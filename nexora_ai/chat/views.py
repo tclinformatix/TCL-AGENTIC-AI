@@ -5,8 +5,8 @@ from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from django.utils.timezone import now
 from system_manager.models import Session, Message
-import os
-from .tools import take_leave_tool_definition, dispatch_tool
+import os,json
+from .tools import get_employee_leave_balance_tool_definition, dispatch_tool
 from openai import OpenAI
 from django.db import transaction
 
@@ -26,10 +26,6 @@ class ChatViewAPI(viewsets.ViewSet):
 
             if not user_message:
                 return Response({"error": "message is required."}, status=400)
-
-            # The raw Bearer token is stored as request.auth by DRF/middleware
-            # so tool functions can make authenticated calls on behalf of the user.
-            token = request.auth or ''
 
             session, _ = Session.objects.get_or_create(
                 user_id=user_id,
@@ -64,7 +60,7 @@ class ChatViewAPI(viewsets.ViewSet):
                     resp = client.chat.completions.create(
                         model=os.environ.get('OLLAMA_MODEL'),
                         messages=ollama_messages,
-                        tools=take_leave_tool_definition,
+                        tools=[*get_employee_leave_balance_tool_definition],
                         stream=False,
                     )
                 except Exception as e:
@@ -95,14 +91,14 @@ class ChatViewAPI(viewsets.ViewSet):
                     ]
                 })
 
-                # Dispatch tool calls
                 for tool_call in assistant_message.tool_calls:
-                    import json
                     tool_name    = tool_call.function.name
                     args         = json.loads(tool_call.function.arguments)
                     tool_call_id = tool_call.id
 
-                    result = dispatch_tool(tool_name, args, user_id, token=token)
+                    result = dispatch_tool(tool_name, args)
+                    if not isinstance(result, str):
+                        result = json.dumps(result)
 
                     Message.objects.create(
                         session=session,
