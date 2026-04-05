@@ -2,30 +2,35 @@ from rest_framework import viewsets
 from rest_framework import status as STATUS
 from rest_framework.decorators import action
 from rest_framework.response import Response
-from rest_framework.permissions import AllowAny
+from rest_framework.permissions import IsAuthenticated
 from django.utils.timezone import now
-from system_manager.models import Session,Message
+from system_manager.models import Session, Message
 import os
-from .tools import take_leave_tool_definition,dispatch_tool
+from .tools import take_leave_tool_definition, dispatch_tool
 from openai import OpenAI
 from django.db import transaction
 
 SYSTEM_PROMPT = os.environ.get('SYSTEM_PROMPT')
 
+
 class ChatViewAPI(viewsets.ViewSet):
-    
+
     @transaction.atomic
-    @action(detail=False, methods=['POST'], url_path='chat',permission_classes=[AllowAny],authentication_classes=[])
+    @action(detail=False, methods=['POST'], url_path='chat', permission_classes=[IsAuthenticated])
     def chat(self, request):
-        
+
         try:
-            user_id = request.data.get('user_id')
+            # user_id comes from the validated HRM JWT — cannot be spoofed by the caller.
+            user_id      = str(request.user.id)
             user_message = request.data.get("user_message", "").strip()
 
-            if not user_id:
-                return Response({"error": "user_id is required."}, status=400)
             if not user_message:
                 return Response({"error": "message is required."}, status=400)
+
+            # The raw Bearer token is stored as request.auth by DRF/middleware
+            # so tool functions can make authenticated calls on behalf of the user.
+            token = request.auth or ''
+
             session, _ = Session.objects.get_or_create(
                 user_id=user_id,
                 date=now().date(),
@@ -35,6 +40,7 @@ class ChatViewAPI(viewsets.ViewSet):
                 session.messages.values("role", "content", "tool_call_id").order_by("created_at")
             )
             Message.objects.create(session=session, role="user", content=user_message)
+
             ollama_messages = [{"role": "system", "content": SYSTEM_PROMPT}]
             for m in history:
                 if m["role"] == "tool":
@@ -51,7 +57,7 @@ class ChatViewAPI(viewsets.ViewSet):
             ollama_messages.append({"role": "user", "content": user_message})
 
             client = OpenAI(base_url=os.environ.get('OLLAMA_URL'), api_key='ollama')
-            
+
             MAX_ITERATIONS = 5
             for _ in range(MAX_ITERATIONS):
                 try:
@@ -75,7 +81,7 @@ class ChatViewAPI(viewsets.ViewSet):
                 assistant_message = choice.message
                 ollama_messages.append({
                     "role": "assistant",
-                    "content": assistant_message.content or "",  
+                    "content": assistant_message.content or "",
                     "tool_calls": [
                         {
                             "id": tc.id,
@@ -89,14 +95,14 @@ class ChatViewAPI(viewsets.ViewSet):
                     ]
                 })
 
-                # Handle all tool calls (following the handle_tool_calls pattern)
+                # Dispatch tool calls
                 for tool_call in assistant_message.tool_calls:
                     import json
-                    tool_name = tool_call.function.name
-                    args = json.loads(tool_call.function.arguments)
+                    tool_name    = tool_call.function.name
+                    args         = json.loads(tool_call.function.arguments)
                     tool_call_id = tool_call.id
 
-                    result = dispatch_tool(tool_name, args, user_id, token='')
+                    result = dispatch_tool(tool_name, args, user_id, token=token)
 
                     Message.objects.create(
                         session=session,
@@ -114,4 +120,4 @@ class ChatViewAPI(viewsets.ViewSet):
             return Response({"error": "Max iterations reached."}, status=500)
 
         except Exception as e:
-            return Response({'error':f'Error: {str(e)}'},status=STATUS.HTTP_400_BAD_REQUEST)
+            return Response({'error': f'Error: {str(e)}'}, status=STATUS.HTTP_400_BAD_REQUEST)

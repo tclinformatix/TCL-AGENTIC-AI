@@ -34,7 +34,9 @@ INSTALLED_APPS = [
     'django.contrib.messages',
     'django.contrib.staticfiles',
     'rest_framework',
+    'corsheaders',
     'system_manager',
+    'authentication',
 ]
 
 AUTHENTICATION_BACKENDS = [
@@ -50,12 +52,9 @@ MIDDLEWARE = [
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
-    
-    # Logging middleware
-    # 'system_manager.erp_logger.middleware.ERPLoggerMiddleware',
-    # # Authentication middleware
-    # 'authentication.middleware.HRMAuthenticationMiddleware',
-    # 'authentication.middleware.AuthenticationExceptionMiddleware',
+    # HRM JWT authentication middleware
+    'authentication.middleware.HRMAuthenticationMiddleware',
+    'authentication.middleware.AuthenticationExceptionMiddleware',
 ]
 
 ROOT_URLCONF = 'agentic_ai.urls'
@@ -106,13 +105,12 @@ TEMPLATES = [
 REST_FRAMEWORK = {
     # Authentication classes (in order of precedence)
     'DEFAULT_AUTHENTICATION_CLASSES': (
-        # Your HRM JWT authentication (for API clients)
-        # 'authentication.drf_auth.HRMJWTAuthentication',
-        
-        # Django session auth (for browsable API and admin)
+        # HRM JWT authentication for API clients
+        'authentication.drf_auth.HRMJWTAuthentication',
+        # Django session auth for admin/browsable API
         'rest_framework.authentication.SessionAuthentication',
     ),
-    
+
     # Default permission (can be overridden per view)
     'DEFAULT_PERMISSION_CLASSES': (
         'rest_framework.permissions.IsAuthenticated',
