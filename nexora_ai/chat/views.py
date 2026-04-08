@@ -61,7 +61,7 @@ class ChatViewAPI(viewsets.ViewSet):
             )
         Message.objects.create(session=session, role="assistant", content=reply)
 
-        return Response({"reply": reply, "session_id": session.id, "session_number": session.session_number})
+        return Response({"reply": reply, "session_number": session.session_number})
 
     def _get_or_create_session(self, user_id: str, user_company_id: str,new_chat: bool):
         today = now().date()

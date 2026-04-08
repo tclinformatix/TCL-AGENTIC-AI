@@ -1,5 +1,6 @@
 from django.conf import settings
 import requests
+from django.utils.timezone import localtime,now
 
 class CommonUtils:
 
@@ -7,6 +8,18 @@ class CommonUtils:
         self.request = request
         self.token = request.auth
         self.base_url = settings.HRM_BASE_URL
+    
+    def fetch_current_date_time(self,args=None):
+        current_dt = localtime(now())
+
+        return {
+            "current_datetime": current_dt.isoformat(),
+            "current_date": current_dt.strftime("%Y-%m-%d"),
+            "current_time": current_dt.strftime("%I:%M:%S %p"),
+            "day": current_dt.strftime("%A"),
+            "timezone": str(current_dt.tzinfo)
+        }
+
 
     def make_request(self, url_path: str, json: dict, method: str = "POST", timeout=10):
         method = method.upper()

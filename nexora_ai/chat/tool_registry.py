@@ -2,6 +2,8 @@ import json
 import logging
 from leave_management.tools.definitions import LEAVE_TOOL_DEFINITIONS
 from leave_management.tools.handlers import LeaveToolHandler
+from common.tools.handlers import CommonToolHandler
+from common.tools.definitions import COMMON_TOOL_DEFINITIONS
 
 logger = logging.getLogger(__name__)
 
@@ -9,9 +11,11 @@ class ToolRegistry:
     def __init__(self, request):
         self._definitions = [
             *LEAVE_TOOL_DEFINITIONS,
+            *COMMON_TOOL_DEFINITIONS,
         ]
         self._handlers = {
             **LeaveToolHandler(request).get_handlers(),
+            **CommonToolHandler(request).get_handlers(),
         }
 
     @property
