@@ -7,6 +7,7 @@ from django.test import AsyncClient, TestCase, TransactionTestCase, override_set
 from django.urls import reverse
 
 from authentication.models import NexoraUser
+from authentication.permission_client import HRMPermissionClient
 from conversations.models import Conversation, Message
 
 # Real HRM user ids are UUIDs, not integers -- HRM's User model uses
@@ -41,6 +42,17 @@ class AuthenticatedAPITestCase(TestCase):
         self.drf_validate = drf_patcher.start()
         self.addCleanup(drf_patcher.stop)
         self.drf_validate.return_value = dict(self.user_data)
+
+        # Every endpoint here is gated on the `nexora-ai` feature, which HRM
+        # owns. These tests are about the chat API, not about the gate, so the
+        # user holds it -- stated explicitly rather than left to a default, so
+        # the gate being removed would not quietly stop being exercised.
+        # tests/access/ is where the gate itself is tested.
+        perm_patcher = mock.patch.object(
+            HRMPermissionClient, 'has_feature', return_value=True
+        )
+        self.has_feature = perm_patcher.start()
+        self.addCleanup(perm_patcher.stop)
 
         self.auth = {'HTTP_AUTHORIZATION': 'Bearer test-token'}
 
@@ -192,6 +204,17 @@ class StreamingTests(TransactionTestCase):
         self.validate = patcher.start()
         self.addCleanup(patcher.stop)
         self.validate.return_value = dict(USER_DATA)
+
+        # Every endpoint here is gated on the `nexora-ai` feature, which HRM
+        # owns. These tests are about the chat API, not about the gate, so the
+        # user holds it -- stated explicitly rather than left to a default, so
+        # the gate being removed would not quietly stop being exercised.
+        # tests/access/ is where the gate itself is tested.
+        perm_patcher = mock.patch.object(
+            HRMPermissionClient, 'has_feature', return_value=True
+        )
+        self.has_feature = perm_patcher.start()
+        self.addCleanup(perm_patcher.stop)
 
         from agent.providers.registry import reset_instances
         reset_instances()

@@ -128,6 +128,51 @@ HRM and ERP **first**.
 
 ---
 
+## 3b. Who may use the assistant
+
+Gated on the HRM feature **`nexora-ai`**, action `view`. HRM owns the grant;
+this service only asks.
+
+* **Declared** by `service_gateway/permission_registry.py`, served at
+  `/api/permission_manager/permission-registry/` — the exact path HRM's
+  `reconcile_permissions` pulls from every sibling service. ERP answers the
+  same endpoint from its decorator registry; this service has no decorators to
+  read, because the gate is one feature for the whole assistant, so the
+  declaration is explicit.
+* **Created** by HRM: `manage.py reconcile_permissions --service nexora_ai`.
+  HRM must have `{DEV,PROD}_NEXORA_AI_BASE_URL` set — wired in HRM's `dev.py`,
+  `prod.py` and `true_test.py` (not `test.py`: the unit suite must not depend
+  on this service being up).
+* **Enforced** by `authentication/permissions.py::HasNexoraAIAccess` on every
+  DRF endpoint, and by `user_has_ai_access` called by hand in
+  `ConversationStreamView` — which has no permission classes, being a plain
+  async Django view. That hand-written check is the one that will be forgotten;
+  `tests/access/` covers it separately for that reason.
+* **Asked** through `authentication/permission_client.py`, cached like a token
+  validation.
+
+Three things worth keeping straight:
+
+**HRM must be asked about a person by username or employee id, never by
+`user.id`.** Its `_resolve_user` tries username, employee id, then an *integer*
+pk — and its user pk is a UUID, so a UUID argument raises inside the int
+conversion and resolves to nobody. The gate would deny everyone and log
+nothing useful.
+
+**"HRM is down" is a 503, never a 403.** A 403 tells people they have lost
+access they still hold and makes the frontend hide the feature. The client
+keeps HRM's last answer under a longer grace key and repeats it — whatever it
+was, allow *or* deny — rather than inventing one.
+
+**A reply we cannot read must not be cached as False.** A 404 from HRM is a
+real "no" (it does not know that user); anything else non-200, or a 200 whose
+body lacks `has_permission`, raises instead.
+
+Hiding the button in the frontend (`src/hooks/useNexoraAIAccess.js`) is a
+courtesy. It secures nothing — a hidden button is still a reachable URL.
+
+---
+
 ## 4. Conversation storage
 
 Long-lived sessions without unbounded growth in the database or the prompt:

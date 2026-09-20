@@ -19,6 +19,10 @@ urlpatterns = [
     path('admin/', admin.site.urls),
     path('api/nexora-ai/', include('conversations.urls')),
     path('api/service/', include('service_gateway.urls')),
+    # HRM's `reconcile_permissions` asks every sibling service for its
+    # permission registry at this exact path, so it is mounted where HRM
+    # looks rather than under /api/service/ with the rest of the mesh.
+    path('api/permission_manager/', include('service_gateway.registry_urls')),
     path('', include('system_manager.urls')),
 ]
 

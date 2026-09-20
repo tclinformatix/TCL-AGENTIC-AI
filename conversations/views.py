@@ -31,7 +31,11 @@ from rest_framework.views import APIView
 from authentication.models import NexoraUser
 
 from agent.runtime import AgentRuntime
-from authentication.permissions import IsNexoraUser
+from authentication.permissions import (
+    HasNexoraAIAccess,
+    PermissionServiceUnavailable,
+    user_has_ai_access,
+)
 
 from .models import Attachment, Conversation, Message
 from .serializers import (
@@ -55,7 +59,7 @@ class ConversationListCreateView(generics.ListCreateAPIView):
     refused but invisible.
     """
 
-    permission_classes = [IsNexoraUser]
+    permission_classes = [HasNexoraAIAccess]
     serializer_class = ConversationListSerializer
 
     def get_queryset(self):
@@ -84,7 +88,7 @@ class ConversationListCreateView(generics.ListCreateAPIView):
 class ConversationDetailView(generics.RetrieveDestroyAPIView):
     """One thread. This is what "resume where you left off" reads."""
 
-    permission_classes = [IsNexoraUser]
+    permission_classes = [HasNexoraAIAccess]
     serializer_class = ConversationDetailSerializer
 
     def get_queryset(self):
@@ -105,7 +109,7 @@ class ConversationDetailView(generics.RetrieveDestroyAPIView):
 class ConversationScopedView(APIView):
     """Shared lookup for the two endpoints that add a turn."""
 
-    permission_classes = [IsNexoraUser]
+    permission_classes = [HasNexoraAIAccess]
 
     def get_conversation(self, request, pk):
         return get_object_or_404(Conversation, pk=pk, user_id=request.user.id)
@@ -201,9 +205,21 @@ class ConversationStreamView(View):
     async def post(self, request, pk):
         user = getattr(request, 'user', None)
         if not isinstance(user, NexoraUser) or not user.is_active or user.is_blocked:
-            # The explicit form of IsNexoraUser. A 401 rather than a 403 so the
-            # frontend's existing refresh-and-retry path handles it.
+            # A 401 rather than a 403 so the frontend's existing
+            # refresh-and-retry path handles it.
             return JsonResponse({'error': 'Authentication required.'}, status=401)
+
+        # The same gate the DRF endpoints apply, asked explicitly because this
+        # view has no permission classes -- it is a plain async Django view.
+        # Hiding the button in the frontend does not close this URL.
+        try:
+            allowed = await sync_to_async(user_has_ai_access)(user)
+        except PermissionServiceUnavailable as exc:
+            return JsonResponse({'error': str(exc.detail)}, status=exc.status_code)
+        if not allowed:
+            return JsonResponse(
+                {'error': 'You do not have access to Nexora AI.'}, status=403
+            )
 
         try:
             payload = json.loads(request.body.decode('utf-8') or '{}')
@@ -316,7 +332,7 @@ class AttachmentUploadView(APIView):
     typing; the attachment is bound to a message when they send it.
     """
 
-    permission_classes = [IsNexoraUser]
+    permission_classes = [HasNexoraAIAccess]
     parser_classes = [MultiPartParser, FormParser]
     throttle_scope = 'nexora_ai_upload'
 
