@@ -14,9 +14,14 @@ Two rules govern everything here, and both are about cost rather than quality:
 
 Both caps keep the *most recent* content, because that is what the current
 question is about.
+
+The one thing here that is *not* about cost is the identity block, and it pays
+for itself: a few dozen tokens saying who is asking removes a round of "which
+employee do you mean?" from a large share of conversations.
 """
 from django.conf import settings
 
+from .identity import identity_message
 from .providers import ChatMessage
 
 
@@ -43,13 +48,25 @@ def summary_message(conversation):
     )
 
 
-def build_messages(history, attachments=None, conversation=None):
+def build_messages(history, attachments=None, conversation=None,
+                   user=None, profile=None):
     """Turn stored rows into the message list a provider takes.
 
     ``history`` is oldest-first and already trimmed by the caller, which is the
     one that can trim it in the database rather than in Python.
+
+    ``user`` and ``profile`` produce the block describing who is asking (see
+    :mod:`agent.identity`). It sits directly after the system prompt and before
+    the summary, so the persona is established, then the person, then what has
+    been said -- and so that a long conversation cannot push the model's sense
+    of who it is talking to out of the window.
     """
     messages = [system_message()]
+
+    if user is not None:
+        caller = identity_message(user, profile)
+        if caller:
+            messages.append(caller)
 
     if conversation is not None:
         compacted = summary_message(conversation)

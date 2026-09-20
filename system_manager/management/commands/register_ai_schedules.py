@@ -24,6 +24,15 @@ SCHEDULES = [
         'crontab': {'minute': '30', 'hour': '3'},
     },
     {
+        'name': 'nexora-ai: trim idle conversations over the per-user cap',
+        'task': 'conversations.tasks.purge_idle_conversations_over_cap',
+        # Just after the absolute purge, and for the same reason: it deletes in
+        # batches and has no business competing with the working day. Running
+        # it second also means it never counts threads the other job is about
+        # to delete anyway.
+        'crontab': {'minute': '45', 'hour': '3'},
+    },
+    {
         'name': 'nexora-ai: probe sibling services',
         'task': 'service_gateway.tasks.probe_services',
         # Frequent enough to notice an outage, rare enough that the probe is

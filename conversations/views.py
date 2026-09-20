@@ -1,6 +1,6 @@
 """The chat API.
 
-Five endpoints, and one of them is unusual enough to explain here.
+A handful of endpoints, and one of them is unusual enough to explain here.
 
 ``ConversationStreamView`` is an **async** Django view returning
 ``text/event-stream``. It stays open for the length of a model generation --
@@ -29,6 +29,8 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from authentication.models import NexoraUser
+from authentication.profile_client import is_cached as profile_is_cached
+from authentication.token_vault import store as vault_store
 
 from agent.runtime import AgentRuntime
 from authentication.permissions import (
@@ -42,10 +44,15 @@ from .serializers import (
     AttachmentSerializer,
     ConversationDetailSerializer,
     ConversationListSerializer,
+    ConversationRenameSerializer,
     CreateMessageSerializer,
     MessageSerializer,
 )
-from .tasks import extract_attachment_text, generate_conversation_title
+from .tasks import (
+    extract_attachment_text,
+    generate_conversation_title,
+    warm_user_profile,
+)
 
 logger = logging.getLogger('nexora_ai.agent')
 
@@ -70,8 +77,17 @@ class ConversationListCreateView(generics.ListCreateAPIView):
         # transcript are the two largest things on a conversation and neither
         # is shown in a list.
         return queryset.only(
-            'id', 'title', 'status', 'created_at', 'last_message_at', 'message_count',
+            'id', 'title', 'title_source', 'status', 'created_at',
+            'last_message_at', 'message_count',
         )
+
+    def list(self, request, *args, **kwargs):
+        # Opening the panel is the one moment in this feature with time to
+        # spare -- the person still has to read this list and type something --
+        # so it is where the identity lookup is paid for. By their first
+        # message it is a cache hit and the generation waits on nothing.
+        _warm_profile(request)
+        return super().list(request, *args, **kwargs)
 
     def create(self, request, *args, **kwargs):
         conversation = Conversation.objects.create(
@@ -85,18 +101,51 @@ class ConversationListCreateView(generics.ListCreateAPIView):
         )
 
 
-class ConversationDetailView(generics.RetrieveDestroyAPIView):
-    """One thread. This is what "resume where you left off" reads."""
+class ConversationDetailView(generics.RetrieveUpdateDestroyAPIView):
+    """One thread: read it, rename it, or clear it from the sidebar.
+
+    PUT is not offered. A conversation is mostly a record of what happened in
+    it, and "replace this conversation with the one in the request body" is not
+    a thing anyone means; PATCH with a title is.
+    """
 
     permission_classes = [HasNexoraAIAccess]
-    serializer_class = ConversationDetailSerializer
+    http_method_names = ['get', 'patch', 'delete', 'head', 'options']
+
+    def get_serializer_class(self):
+        # Reading a thread returns its transcript; renaming one must not, or
+        # every rename would ship the whole conversation back to redraw a
+        # single row of the sidebar.
+        if self.request.method == 'PATCH':
+            return ConversationRenameSerializer
+        return ConversationDetailSerializer
 
     def get_queryset(self):
-        return (
-            Conversation.objects
-            .filter(user_id=self.request.user.id)
-            .prefetch_related('messages__attachments')
+        queryset = Conversation.objects.filter(user_id=self.request.user.id)
+        if self.request.method == 'PATCH':
+            return queryset
+        return queryset.prefetch_related('messages__attachments')
+
+    def perform_update(self, serializer):
+        """Record that the name is now theirs, not the model's.
+
+        A blank title is a reset rather than a rejection: it hands the thread
+        back to the auto-namer, which is the only sensible reading of someone
+        clearing the box, and it is re-queued here so the name comes back
+        without waiting for another turn.
+        """
+        title = serializer.validated_data.get('title', '').strip()
+
+        if title:
+            serializer.save(
+                title=title, title_source=Conversation.TitleSource.USER,
+            )
+            return
+
+        conversation = serializer.save(
+            title='', title_source=Conversation.TitleSource.AUTO,
         )
+        _maybe_title(conversation)
 
     def perform_destroy(self, instance):
         # Archive rather than delete. A person clearing their sidebar has not
@@ -311,13 +360,35 @@ def _sse(event, data):
     return f'event: {event}\ndata: {json.dumps(data)}\n\n'
 
 
+def _warm_profile(request):
+    """Queue the identity lookup for this caller, if it is not already cached.
+
+    Cheap to ask: a cache read, and nothing at all when the answer is already
+    there -- which it is for all but the first request of a six-hour window. A
+    broker that is down costs a log line, not a failed page: the runtime will
+    fetch the profile inline instead.
+    """
+    user = getattr(request, 'user', None)
+    token = getattr(user, 'token', None)
+    if not user or not token or profile_is_cached(user):
+        return
+    try:
+        handle = vault_store(token)
+        if handle:
+            warm_user_profile.delay(str(user.id), handle)
+    except Exception:
+        logger.warning(
+            "Could not queue the profile lookup for %s", user.id, exc_info=True
+        )
+
+
 def _maybe_title(conversation):
     """Name an untitled thread, once, in the background.
 
     Off the request path deliberately: naming costs another model call, and
     nobody should wait for a sidebar label.
     """
-    if conversation.title:
+    if conversation.title or conversation.title_source == Conversation.TitleSource.USER:
         return
     try:
         generate_conversation_title.delay(str(conversation.id))

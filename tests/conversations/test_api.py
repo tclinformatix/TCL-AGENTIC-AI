@@ -8,6 +8,7 @@ from django.urls import reverse
 
 from authentication.models import NexoraUser
 from authentication.permission_client import HRMPermissionClient
+from authentication.profile_client import HRMProfileClient
 from conversations.models import Conversation, Message
 
 # Real HRM user ids are UUIDs, not integers -- HRM's User model uses
@@ -53,6 +54,15 @@ class AuthenticatedAPITestCase(TestCase):
         )
         self.has_feature = perm_patcher.start()
         self.addCleanup(perm_patcher.stop)
+
+        # The identity cache is process-global and keyed by user id, and every
+        # test in this file is the same user. Sending a message reaches for a
+        # profile, finds the mesh refused (this suite is offline), and
+        # remembers that -- so without this, one test's cached "HRM had
+        # nothing" silently decides what a later test sees.
+        for user_id in (MY_ID, THEIR_ID):
+            HRMProfileClient.forget(user_id)
+            self.addCleanup(HRMProfileClient.forget, user_id)
 
         self.auth = {'HTTP_AUTHORIZATION': 'Bearer test-token'}
 

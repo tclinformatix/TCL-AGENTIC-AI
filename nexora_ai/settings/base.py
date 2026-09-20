@@ -292,9 +292,37 @@ NEXORA_AI_SYSTEM_PROMPT = os.environ.get('NEXORA_AI_SYSTEM_PROMPT') or (
 )
 
 # =============================================================================
+# WHO THE ASSISTANT IS TALKING TO
+# =============================================================================
+# A token validation says which person is calling; it does not say their name,
+# job title or department. Those come from one call to HRM, cached hard --
+# because they are read on the way into every generation and they change a
+# handful of times in a career. See authentication/profile_client.py.
+USER_PROFILE_CACHE_TTL = _as_int(os.environ.get('USER_PROFILE_CACHE_TTL'), 6 * 3600)
+
+# Tight, and not retried: this call can happen with someone watching a cursor
+# blink, and its entire purpose is a better greeting. Late is worse than absent.
+USER_PROFILE_REQUEST_TIMEOUT = _as_int(os.environ.get('USER_PROFILE_REQUEST_TIMEOUT'), 4)
+
+# How long "HRM has no useful profile for this person" is remembered. Short,
+# because the usual cause -- a new employee record, a superuser account that
+# has just been given one -- resolves itself; long enough that an account which
+# will never have one does not pay the timeout on every message.
+USER_PROFILE_MISS_TTL = _as_int(os.environ.get('USER_PROFILE_MISS_TTL'), 600)
+
+# =============================================================================
 # CONVERSATIONS AND UPLOADS
 # =============================================================================
 CONVERSATION_RETENTION_DAYS = _as_int(os.environ.get('CONVERSATION_RETENTION_DAYS'), 180)
+
+# --- per-user retention -------------------------------------------------
+# The absolute window above bounds the tables; these two bound one person's
+# sidebar. Past CONVERSATION_MAX_PER_USER threads, the ones that have sat
+# untouched longest are deleted -- and only those that have *also* been idle
+# for CONVERSATION_IDLE_DAYS, so a heavy week of real work is never swept.
+# Both conditions must hold, which is what makes the rule safe to run nightly.
+CONVERSATION_MAX_PER_USER = _as_int(os.environ.get('CONVERSATION_MAX_PER_USER'), 100)
+CONVERSATION_IDLE_DAYS = _as_int(os.environ.get('CONVERSATION_IDLE_DAYS'), 60)
 
 # --- rolling compaction -------------------------------------------------
 # Chat sessions are long-lived on purpose: people return to the same thread for

@@ -2,9 +2,9 @@
 
 The dividing line is strict and it is the reason this service stays responsive
 under load: if a person is waiting on it, it runs in the request; if not, it
-runs here. Summarising, naming a thread, reading a PDF and deleting old data
-are all things nobody is waiting on, and all things that would otherwise add
-seconds to a reply.
+runs here. Summarising, naming a thread, reading a PDF, looking up who the
+caller is and deleting old data are all things nobody is waiting on, and all
+things that would otherwise add seconds to a reply.
 """
 import logging
 
@@ -12,6 +12,7 @@ from asgiref.sync import async_to_sync
 from celery import shared_task
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Count
 from django.utils import timezone
 
 from .models import Attachment, Conversation, Message
@@ -77,7 +78,14 @@ def compact_conversation(conversation_id):
 
 @shared_task(name='conversations.tasks.generate_conversation_title')
 def generate_conversation_title(conversation_id):
-    """Name a thread from its opening exchange."""
+    """Name a thread from its opening exchange.
+
+    Refuses to touch a thread the person has renamed themselves. That check is
+    on ``title_source`` and not merely on "is the title empty", because the two
+    disagree in the case that matters: someone renames a thread, the model
+    later produces a better name for it, and the background task quietly
+    overwrites what they chose.
+    """
     from agent.providers import ChatMessage, ProviderError, get_provider
 
     try:
@@ -85,6 +93,8 @@ def generate_conversation_title(conversation_id):
     except Conversation.DoesNotExist:
         return 'gone'
 
+    if conversation.title_source == Conversation.TitleSource.USER:
+        return 'named by the user'
     if conversation.title:
         return 'already titled'
 
@@ -100,22 +110,57 @@ def generate_conversation_title(conversation_id):
     provider = get_provider(model=settings.LLM_UTILITY_MODEL, max_tokens=32)
     try:
         result = async_to_sync(provider.complete)([
-            ChatMessage(role='system', content=(
-                'Give this conversation a short title of at most six words. '
-                'Reply with the title alone: no quotes, no punctuation at the end.'
-            )),
+            ChatMessage(role='system', content=TITLE_PROMPT),
             ChatMessage(role='user', content=first.content[:1000]),
         ])
     except ProviderError:
         # Fall back to the user's own words rather than leaving it blank. An
         # untitled row in the sidebar is worse than an imperfect title.
-        title = first.content
+        title = ''
     else:
-        title = result.text or first.content
+        title = result.text or ''
 
-    conversation.title = ' '.join(title.strip().strip('"\'').split())[:160]
-    conversation.save(update_fields=['title', 'updated_at'])
-    return conversation.title
+    title = clean_title(title) or clean_title(first.content, words=8)
+    if not title:
+        return 'nothing to title'
+
+    # Written under a filter rather than a plain save: the person may have
+    # renamed the thread in the seconds this task spent waiting on a model, and
+    # the last writer must be them, not this.
+    updated = (
+        Conversation.objects
+        .filter(pk=conversation.pk, title_source=Conversation.TitleSource.AUTO, title='')
+        .update(title=title, updated_at=timezone.now())
+    )
+    if not updated:
+        return 'renamed while titling'
+    return title
+
+
+TITLE_PROMPT = (
+    'Give this conversation a short title of at most six words. '
+    'Reply with the title alone: no quotes, no punctuation at the end.'
+)
+
+
+def clean_title(text, words=None):
+    """A single tidy line fit for the sidebar.
+
+    Used on both the model's answer and the fallback to the user's own first
+    message, so a model that replies with a paragraph and a model that is down
+    produce the same *shape* of label rather than one neat title and one wall
+    of text spilling out of the list.
+    """
+    if not text:
+        return ''
+    # First line only: a chatty small model likes to add "Here is a title:".
+    line = text.strip().splitlines()[0] if text.strip() else ''
+    line = ' '.join(line.split()).strip('"\'` ').rstrip('.,:;!-')
+    if words:
+        parts = line.split(' ')
+        if len(parts) > words:
+            line = ' '.join(parts[:words]) + '...'
+    return line[:160]
 
 
 @shared_task(name='conversations.tasks.extract_attachment_text')
@@ -236,13 +281,53 @@ def _extract_xlsx(attachment, limit):
         return '\n'.join(parts)
 
 
+DELETE_BATCH_SIZE = 200
+
+
+def delete_conversations(conversation_ids):
+    """Delete conversations and the files that belong to them.
+
+    The rows go by cascade -- messages, attachments, runs. The uploaded *files*
+    do not: a ``FileField`` row disappearing leaves its bytes on disk forever,
+    and retention that frees rows while the attachment directory grows without
+    bound is retention that does not work. So the files are unlinked first,
+    inside the same call, rather than left to a sweeper nobody wrote.
+
+    Deleted in batches so a first run against a long-neglected database does
+    not take one enormous lock.
+    """
+    total = 0
+    ids = list(conversation_ids)
+
+    for start in range(0, len(ids), DELETE_BATCH_SIZE):
+        batch = ids[start:start + DELETE_BATCH_SIZE]
+
+        # Before the rows go, so there is still something to ask where the
+        # bytes are. A file that is already gone is not an error -- storage and
+        # database can disagree after a restore.
+        for attachment in Attachment.objects.filter(conversation_id__in=batch):
+            try:
+                attachment.file.delete(save=False)
+            except Exception:
+                logger.warning(
+                    "Could not remove the file for attachment %s", attachment.id,
+                    exc_info=True,
+                )
+
+        with transaction.atomic():
+            Conversation.objects.filter(id__in=batch).delete()
+        total += len(batch)
+
+    return total
+
+
 @shared_task(name='conversations.tasks.purge_expired_conversations')
 def purge_expired_conversations():
-    """Delete threads past the retention window.
+    """Delete threads past the absolute retention window.
 
-    The only thing that bounds these tables in absolute terms. Deleted in
-    batches so a first run against a long-neglected database does not take one
-    enormous lock.
+    The only thing that bounds these tables regardless of who is using them.
+    Its companion below bounds one person's history instead; this one does not
+    care whose thread it is.
     """
     cutoff = timezone.now() - timezone.timedelta(days=settings.CONVERSATION_RETENTION_DAYS)
 
@@ -251,16 +336,107 @@ def purge_expired_conversations():
         batch = list(
             Conversation.objects
             .filter(last_message_at__lt=cutoff)
-            .values_list('id', flat=True)[:200]
+            .values_list('id', flat=True)[:DELETE_BATCH_SIZE]
         )
         if not batch:
             break
-        with transaction.atomic():
-            # Messages and attachments go with it by cascade; attachment files
-            # on disk are swept separately below.
-            deleted, _ = Conversation.objects.filter(id__in=batch).delete()
-        total += len(batch)
+        total += delete_conversations(batch)
 
     if total:
         logger.info("Purged %s conversations older than %s", total, cutoff.date())
     return total
+
+
+@shared_task(name='conversations.tasks.purge_idle_conversations_over_cap')
+def purge_idle_conversations_over_cap():
+    """Trim any one person's history back to the cap, oldest idle threads first.
+
+    Two conditions, and *both* must hold before a thread is deleted:
+
+    * its owner is over ``CONVERSATION_MAX_PER_USER`` threads, and
+    * it has been idle for ``CONVERSATION_IDLE_DAYS``.
+
+    Neither alone is enough, and the reason is what makes this safe to run
+    every night. Age alone would delete a two-month-old thread from someone who
+    has nine, which is a thread they still open. Count alone would delete
+    someone's thread from this morning because they had a busy week. Together
+    they say the only thing worth saying: *you have far more of these than a
+    sidebar can show, and these particular ones you stopped using long ago.*
+
+    "Idle" is ``last_message_at``, which only a real turn moves -- not
+    ``updated_at``, which a rename or an archive touches. Renaming a thread
+    does not rescue it from deletion, and it should not: the question is
+    whether the conversation is still being *used*.
+
+    Only the surplus goes. A person at 140 threads with 130 of them idle loses
+    40 and keeps 100 -- the newest 100, whatever their age.
+    """
+    cap = getattr(settings, 'CONVERSATION_MAX_PER_USER', 100)
+    idle_days = getattr(settings, 'CONVERSATION_IDLE_DAYS', 60)
+    if cap <= 0:
+        return 0
+
+    cutoff = timezone.now() - timezone.timedelta(days=idle_days)
+
+    # One grouped pass to find the few users this can possibly apply to,
+    # instead of a per-user count over everybody. ``order_by()`` clears the
+    # model's default ordering, which would otherwise join ``last_message_at``
+    # into the GROUP BY and return one row per conversation.
+    crowded = (
+        Conversation.objects
+        .values('user_id')
+        .annotate(total=Count('id'))
+        .filter(total__gt=cap)
+        .order_by()
+    )
+
+    total = 0
+    for row in crowded:
+        surplus = row['total'] - cap
+
+        # Oldest-idle first, and never more than the surplus: the slice is what
+        # keeps the newest ``cap`` threads no matter how old they are.
+        doomed = list(
+            Conversation.objects
+            .filter(user_id=row['user_id'], last_message_at__lt=cutoff)
+            .order_by('last_message_at')
+            .values_list('id', flat=True)[:surplus]
+        )
+        if not doomed:
+            continue
+
+        deleted = delete_conversations(doomed)
+        total += deleted
+        logger.info(
+            "Trimmed %s idle conversations for user %s (%s over the cap of %s)",
+            deleted, row['user_id'], surplus, cap,
+        )
+
+    return total
+
+
+@shared_task(name='conversations.tasks.warm_user_profile')
+def warm_user_profile(user_id, token_handle):
+    """Fetch and cache who someone is, before they ask anything.
+
+    Queued when the panel is opened, which is the one moment in this feature
+    where there is time to spare: the person still has to read the sidebar and
+    type. By the time their first message arrives the profile is a cache hit,
+    and the generation never waits on HRM.
+
+    The token arrives as a vault handle, never as the JWT itself -- task
+    arguments go into the broker and the result backend, and a bearer
+    credential does not belong in either.
+    """
+    from authentication.models import NexoraUser
+    from authentication.profile_client import profile_for
+    from authentication.token_vault import resolve
+
+    token = resolve(token_handle)
+    if not token:
+        # The handle expired, or the person logged out. Nothing to warm with,
+        # and the next real request will fetch it inline.
+        return 'no token'
+
+    user = NexoraUser({'user_id': user_id, 'username': '', '_token': token})
+    return 'warmed' if profile_for(user, user_token=token) else 'nothing to cache'

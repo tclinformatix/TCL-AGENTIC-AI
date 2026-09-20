@@ -13,6 +13,11 @@ Two things it does that are easy to leave out and expensive to add later:
 * **A disconnect is not a loss.** If the reader goes away mid-stream the
   partial text is saved and the turn is marked cancelled. Half an answer is
   still worth reading, and the model has already been paid for it.
+* **The model is told who is asking.** Every turn carries a short block naming
+  the caller and their role (:mod:`agent.identity`), served from cache so it
+  costs nothing per turn. It is loaded here rather than at the view, because
+  the non-streaming endpoint and Celery go through this same method and would
+  otherwise each need to remember to do it.
 """
 import logging
 import time
@@ -20,6 +25,7 @@ import time
 from asgiref.sync import sync_to_async
 from django.utils import timezone
 
+from authentication.profile_client import profile_for
 from conversations.models import Message
 
 from .compaction import maybe_compact
@@ -53,7 +59,11 @@ class AgentRuntime:
 
         history = await self._load_history()
         attachments = await self._load_attachments(user_message)
-        messages = build_messages(history, attachments, conversation=self.conversation)
+        profile = await self._load_profile()
+        messages = build_messages(
+            history, attachments, conversation=self.conversation,
+            user=self.user, profile=profile,
+        )
 
         parts = []
         usage = None
@@ -146,6 +156,19 @@ class AgentRuntime:
         rows = list(queryset.order_by('-created_at')[:history_limit()])
         rows.reverse()
         return rows
+
+    @sync_to_async
+    def _load_profile(self):
+        """Who is asking, from cache if at all possible.
+
+        Almost always a dict lookup: the profile is cached for hours, and
+        ``conversations.tasks.warm_user_profile`` fills that cache when the
+        panel is opened, well before anyone has finished typing. The uncached
+        path is one tightly timed-out, un-retried call to HRM, and it cannot
+        fail the turn -- ``profile_for`` swallows everything and returns None,
+        which just means a shorter identity block.
+        """
+        return profile_for(self.user, user_token=self.user_token)
 
     @sync_to_async
     def _load_attachments(self, user_message):

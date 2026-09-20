@@ -115,11 +115,17 @@ class ServiceClient:
     # -- requests ---------------------------------------------------------
 
     def request(self, method, endpoint, data=None, params=None, user_token=None,
-                signing='shared', timeout=None, headers=None):
+                signing='shared', timeout=None, headers=None, retries=None):
         """Make one signed call and return the decoded JSON body.
 
         ``user_token`` is the calling person's HRM JWT. Pass it for anything
         done on someone's behalf; omit it only for genuinely service-wide calls.
+
+        ``retries`` overrides ``SERVICE_REQUEST_RETRIES`` for this call. Pass
+        ``0`` when somebody is waiting on the answer in real time: the default
+        turns one 20-second timeout into three plus backoff, which is the right
+        trade for a background job and the wrong one for a call made while a
+        chat reply is being assembled.
         """
         method = method.upper()
         url = f"{self.base_url}{endpoint if endpoint.startswith('/') else '/' + endpoint}"
@@ -131,7 +137,11 @@ class ServiceClient:
 
         attempts = 1
         if method in self.IDEMPOTENT_METHODS:
-            attempts += max(0, getattr(settings, 'SERVICE_REQUEST_RETRIES', 2))
+            allowed = (
+                getattr(settings, 'SERVICE_REQUEST_RETRIES', 2)
+                if retries is None else retries
+            )
+            attempts += max(0, allowed)
 
         last_error = None
         for attempt in range(attempts):

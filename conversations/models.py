@@ -39,9 +39,14 @@ model still knows what the conversation has been about. Nothing is deleted:
 every original message stays readable, so the person scrolling back sees their
 real history, not the summary.
 
-*Whole threads expire.* ``conversations.tasks.purge_expired_conversations``
-deletes past the retention window, which is the only thing that bounds the
-table in absolute terms.
+*Whole threads expire.* Two rules, and they answer different questions.
+``conversations.tasks.purge_expired_conversations`` deletes anything past the
+absolute retention window, which is what bounds the table no matter who is
+using it. ``conversations.tasks.purge_idle_conversations_over_cap`` bounds one
+*person's* history instead: past a per-user cap, their oldest idle threads go
+first. Someone who starts a thread a day would otherwise accumulate a sidebar
+nobody can find anything in, months before the absolute window touches any of
+it.
 
 Sessions resume from this without any extra machinery: a conversation is the
 session. Reopening the panel loads the most recent active thread and its
@@ -63,6 +68,10 @@ class Conversation(models.Model):
         ACTIVE = 'active', 'Active'
         ARCHIVED = 'archived', 'Archived'
 
+    class TitleSource(models.TextChoices):
+        AUTO = 'auto', 'Generated'
+        USER = 'user', 'Renamed by the user'
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
 
     # HRM's user id -- a UUID, not an integer. Not a foreign key, and there is
@@ -77,6 +86,17 @@ class Conversation(models.Model):
     company_reference_id = models.BigIntegerField(null=True, blank=True, db_index=True)
 
     title = models.CharField(max_length=160, blank=True)
+
+    # Who named it. The auto-namer reads this and stops: a thread the person
+    # took the trouble to rename must not be renamed back by a background task
+    # the next time it is titled, which is the sort of bug that looks like the
+    # product forgetting what you told it. Blanking the title through the API
+    # sets this back to AUTO, so "reset the name" is expressible without a
+    # second endpoint.
+    title_source = models.CharField(
+        max_length=8, choices=TitleSource.choices, default=TitleSource.AUTO
+    )
+
     status = models.CharField(
         max_length=16, choices=Status.choices, default=Status.ACTIVE, db_index=True
     )
@@ -114,6 +134,17 @@ class Conversation(models.Model):
             models.Index(
                 fields=['user_id', 'status', '-last_message_at'],
                 name='conv_user_status_recent',
+            ),
+            # The retention sweep, exactly: how many threads does this person
+            # have, and which of them have been idle longest. The index above
+            # cannot serve it -- ``status`` sits between the two columns it
+            # needs, so the rows for one user are grouped by status before they
+            # are ordered by age, and retention does not care about status.
+            # With this one, counting every user's threads is an index-only
+            # scan and picking the oldest is a walk from one end.
+            models.Index(
+                fields=['user_id', 'last_message_at'],
+                name='conv_user_idle',
             ),
         ]
 

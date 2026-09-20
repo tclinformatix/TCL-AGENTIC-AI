@@ -103,10 +103,16 @@ build ever-longer prompts. Four things prevent that.
 memory and written once on completion. A row or an `UPDATE` per token would be
 thousands of writes for one answer.
 
-**Reads are indexed for the only two queries that exist** — the sidebar
-(`user_id, status, -last_message_at`) and one thread in order
-(`conversation, created_at`). Neither is ever a sort over a growing table.
+**Reads are indexed for the queries that exist** — the sidebar
+(`user_id, status, -last_message_at`), one thread in order
+(`conversation, created_at`), and the retention sweep
+(`user_id, last_message_at`). None is ever a sort over a growing table.
 `message_count` is denormalised because the trigger check reads it every turn.
+
+> The sidebar index cannot serve the retention sweep: `status` sits between the
+> two columns it needs, so one user's rows are grouped by status before they
+> are ordered by age — and retention does not care about status. Hence the
+> third index rather than a reuse of the first.
 
 **Old turns are compacted, not re-read.** Past
 `CONVERSATION_COMPACT_AFTER_MESSAGES` turns, a Celery task folds the older ones
@@ -119,9 +125,42 @@ model still knows what the conversation has been about.
 > only what the *model* is shown gets compacted. Compaction is idempotent and
 > restartable: it recomputes from `summary_through` forward.
 
-**Whole threads expire.** `purge_expired_conversations` deletes past
-`CONVERSATION_RETENTION_DAYS`, in batches so a first run does not take one
-enormous lock.
+**Whole threads expire**, under two rules that answer different questions.
+
+`purge_expired_conversations` bounds the *tables*: anything idle past
+`CONVERSATION_RETENTION_DAYS` (180) goes, whoever owns it.
+
+`purge_idle_conversations_over_cap` bounds one *person's* history. Past
+`CONVERSATION_MAX_PER_USER` (100) threads, their longest-idle ones are deleted
+— but only those that have also gone untouched for `CONVERSATION_IDLE_DAYS`
+(60). **Both conditions are load-bearing.** Age alone would delete a
+two-month-old thread from someone who has nine, which is a thread they still
+open; count alone would delete this morning's thread because they had a busy
+week. Only the surplus goes, longest-idle first, so the newest 100 survive
+whatever their age — and a person with 120 threads all used this week stays at
+120, because the sweep has nothing it is allowed to take.
+
+"Idle" is `last_message_at`, which only a real turn moves. Renaming or
+archiving a thread does not rescue it: the question is whether it is still
+*used*.
+
+Both delete in batches so a first run against a long-neglected database does
+not take one enormous lock, and both unlink the attachments' files as well as
+their rows — a `FileField` row disappearing leaves its bytes on disk forever.
+
+### Naming a thread
+
+A new thread is named from its opening question by a Celery task, because
+nobody should wait on a model call for a sidebar label. A person can rename one
+with `PATCH /api/nexora-ai/conversations/<id>/`, which accepts a title and
+nothing else.
+
+`title_source` (`auto` | `user`) is what makes a rename stick, and it is not
+redundant with "does it have a title". Titling is queued *after* a turn
+completes, so it lands after a rename; a check for an empty title would let the
+model overwrite the name someone chose. The task refuses `title_source='user'`
+and writes conditionally, so a rename arriving mid-generation still wins.
+Clearing the title resets it to `auto` and re-queues naming.
 
 ### Sessions and resuming
 
@@ -131,6 +170,28 @@ server-side session state. The panel remembers the last conversation id in
 another device and survives a restart. Deleting a thread archives it rather
 than destroying it: clearing a sidebar is not a request to destroy the record
 of what someone was told.
+
+### Knowing who is asking
+
+Every turn carries a short system block naming the caller — their name, job
+title, department, company, joining date, and today's date. It comes from HRM's
+`/api/auth/get-user-details/`, fetched **with the caller's own token** (the one
+profile endpoint an ordinary employee may call about themselves, and the reason
+this cannot be used to read a colleague's record) and cached for six hours
+behind the same local-dict → Redis layering token validation uses.
+
+It is built to be invisible when it fails and cheap when it works:
+
+* A failed or slow lookup is **no block**, never an error — 4-second timeout,
+  no retries, every exception swallowed.
+* Opening the panel queues `warm_user_profile`, so the cache is warm before
+  anyone finishes typing. The token reaches that task as a vault handle.
+* The fields carried are an allowlist. HRM's response also holds date of birth,
+  blood group, gender and phone numbers; none of them help answer a question
+  about work, and all of them would be paid for in tokens on every turn.
+* The block ends with an explicit instruction to use the facts only where they
+  change the answer. Without it, a model opens every reply by reciting the
+  user's job title back to them.
 
 ---
 
@@ -247,6 +308,11 @@ curl .../health/mesh/                  # model backend + breaker state (slow; no
 `/health/` deliberately does **not** consult HRM: a probe that did would take
 this service out of rotation whenever HRM hiccuped, turning one service's bad
 minute into two services' outage.
+
+`register_ai_schedules` is part of the deploy and must be run after adding a
+periodic task. django_celery_beat reads its schedule from the database, so a
+task nobody registered simply never runs — silently, with nothing to alert on.
+HRM lost two jobs that way for months.
 
 ---
 
