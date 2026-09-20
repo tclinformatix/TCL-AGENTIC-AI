@@ -9,15 +9,21 @@ from django.urls import reverse
 from authentication.models import NexoraUser
 from conversations.models import Conversation, Message
 
+# Real HRM user ids are UUIDs, not integers -- HRM's User model uses
+# `id = models.UUIDField(primary_key=True)`. Using integers here would make the
+# suite pass against a schema the real service cannot store.
+MY_ID = '11111111-1111-4111-8111-111111111111'
+THEIR_ID = '99999999-9999-4999-8999-999999999999'
+
 USER_DATA = {
     'valid': True,
-    'user_id': 11,
+    'user_id': MY_ID,
     'username': 'asha',
     'company_reference_id': 4,
     'permissions': [],
     'groups': [],
 }
-OTHER_USER = {**USER_DATA, 'user_id': 99, 'username': 'someone-else'}
+OTHER_USER = {**USER_DATA, 'user_id': THEIR_ID, 'username': 'someone-else'}
 
 
 class AuthenticatedAPITestCase(TestCase):
@@ -51,7 +57,7 @@ class ConversationTests(AuthenticatedAPITestCase):
         )
         self.assertEqual(response.status_code, 201)
         conversation = Conversation.objects.get(id=response.json()['id'])
-        self.assertEqual(conversation.user_id, 11)
+        self.assertEqual(str(conversation.user_id), MY_ID)
 
     def test_company_is_stamped_at_creation(self):
         # Not looked up later: transferring someone between companies must not
@@ -60,8 +66,8 @@ class ConversationTests(AuthenticatedAPITestCase):
         self.assertEqual(Conversation.objects.get().company_reference_id, 4)
 
     def test_list_shows_only_my_conversations(self):
-        Conversation.objects.create(user_id=11, title='Mine')
-        Conversation.objects.create(user_id=99, title='Not mine')
+        Conversation.objects.create(user_id=MY_ID, title='Mine')
+        Conversation.objects.create(user_id=THEIR_ID, title='Not mine')
 
         response = self.client.get(reverse('conversations:conversation-list'), **self.auth)
         titles = [row['title'] for row in response.json()['results']]
@@ -69,14 +75,14 @@ class ConversationTests(AuthenticatedAPITestCase):
 
     def test_another_users_conversation_is_not_found(self):
         # Not merely refused: a 404 does not confirm that the id exists.
-        theirs = Conversation.objects.create(user_id=99, title='Theirs')
+        theirs = Conversation.objects.create(user_id=THEIR_ID, title='Theirs')
         response = self.client.get(
             reverse('conversations:conversation-detail', args=[theirs.id]), **self.auth
         )
         self.assertEqual(response.status_code, 404)
 
     def test_detail_returns_the_transcript_so_a_session_can_resume(self):
-        conversation = Conversation.objects.create(user_id=11, title='Yesterday')
+        conversation = Conversation.objects.create(user_id=MY_ID, title='Yesterday')
         Message.objects.create(conversation=conversation, role='user', content='hello')
         Message.objects.create(conversation=conversation, role='assistant', content='hi')
 
@@ -87,8 +93,8 @@ class ConversationTests(AuthenticatedAPITestCase):
         self.assertEqual([m['content'] for m in messages], ['hello', 'hi'])
 
     def test_archived_conversations_are_hidden_by_default(self):
-        Conversation.objects.create(user_id=11, title='Old', status='archived')
-        Conversation.objects.create(user_id=11, title='Current')
+        Conversation.objects.create(user_id=MY_ID, title='Old', status='archived')
+        Conversation.objects.create(user_id=MY_ID, title='Current')
 
         response = self.client.get(reverse('conversations:conversation-list'), **self.auth)
         self.assertEqual([r['title'] for r in response.json()['results']], ['Current'])
@@ -101,7 +107,7 @@ class ConversationTests(AuthenticatedAPITestCase):
     def test_delete_archives_rather_than_destroys(self):
         # Clearing the sidebar is not a request to destroy the record of what
         # someone was told.
-        conversation = Conversation.objects.create(user_id=11)
+        conversation = Conversation.objects.create(user_id=MY_ID)
         self.client.delete(
             reverse('conversations:conversation-detail', args=[conversation.id]), **self.auth
         )
@@ -118,7 +124,7 @@ class MessageTests(AuthenticatedAPITestCase):
         from agent.providers.registry import reset_instances
         reset_instances()
         self.addCleanup(reset_instances)
-        self.conversation = Conversation.objects.create(user_id=11)
+        self.conversation = Conversation.objects.create(user_id=MY_ID)
         self.url = reverse('conversations:message-create', args=[self.conversation.id])
 
     def test_sending_a_message_stores_both_turns(self):
@@ -161,7 +167,7 @@ class MessageTests(AuthenticatedAPITestCase):
         self.assertEqual(response.status_code, 400)
 
     def test_cannot_post_into_someone_elses_conversation(self):
-        theirs = Conversation.objects.create(user_id=99)
+        theirs = Conversation.objects.create(user_id=THEIR_ID)
         response = self.client.post(
             reverse('conversations:message-create', args=[theirs.id]),
             data=json.dumps({'content': 'hello'}),
@@ -192,7 +198,7 @@ class StreamingTests(TransactionTestCase):
         self.addCleanup(reset_instances)
 
         self.async_client = AsyncClient()
-        self.conversation = Conversation.objects.create(user_id=11)
+        self.conversation = Conversation.objects.create(user_id=MY_ID)
         self.url = reverse('conversations:conversation-stream', args=[self.conversation.id])
 
     def stream(self, content='hello world'):
@@ -258,7 +264,7 @@ class StreamingTests(TransactionTestCase):
         self.assertEqual(asyncio.run(run()).status_code, 401)
 
     def test_cannot_stream_into_someone_elses_conversation(self):
-        theirs = Conversation.objects.create(user_id=99)
+        theirs = Conversation.objects.create(user_id=THEIR_ID)
 
         async def run():
             return await self.async_client.post(
@@ -274,7 +280,7 @@ class AttachmentTests(AuthenticatedAPITestCase):
 
     def setUp(self):
         super().setUp()
-        self.conversation = Conversation.objects.create(user_id=11)
+        self.conversation = Conversation.objects.create(user_id=MY_ID)
         self.url = reverse('conversations:attachment-upload')
 
     def upload(self, name='notes.txt', content=b'hello', content_type='text/plain'):
@@ -301,7 +307,7 @@ class AttachmentTests(AuthenticatedAPITestCase):
         self.assertEqual(response.status_code, 413)
 
     def test_cannot_upload_into_someone_elses_conversation(self):
-        theirs = Conversation.objects.create(user_id=99)
+        theirs = Conversation.objects.create(user_id=THEIR_ID)
         from django.core.files.uploadedfile import SimpleUploadedFile
         response = self.client.post(
             self.url,

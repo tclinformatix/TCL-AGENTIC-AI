@@ -13,6 +13,17 @@ Deliberately immutable after construction. A thread cannot observe a
 half-updated user, and no code can talk itself into "fixing up" a permission
 locally: the only way to change what this object says is to change it in HRM.
 """
+import uuid
+
+
+def _coerce_id(value):
+    """HRM's user id as a UUID when it is one, otherwise unchanged."""
+    if isinstance(value, uuid.UUID):
+        return value
+    try:
+        return uuid.UUID(str(value))
+    except (ValueError, AttributeError, TypeError):
+        return value
 
 
 class NexoraUser:
@@ -30,7 +41,15 @@ class NexoraUser:
         if 'username' not in user_data:
             raise ValueError("user_data must contain 'username'")
 
-        self.id = user_data['user_id']
+        # HRM's user id is a UUID, and it arrives over JSON as a string. It is
+        # coerced here because the difference is invisible until it bites:
+        # `UUID(x) == str(x)` is False, so an ownership check comparing a row's
+        # UUID against a raw string would refuse the owner their own data, and
+        # an ORM filter would raise rather than return nothing.
+        #
+        # A value that is not a UUID is kept as-is rather than rejected, so a
+        # deployment whose HRM uses integer ids still works.
+        self.id = _coerce_id(user_data['user_id'])
         self.pk = self.id
         self.username = user_data.get('username', '')
         self.email = user_data.get('email', '')

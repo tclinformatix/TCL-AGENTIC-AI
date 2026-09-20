@@ -15,9 +15,11 @@ from authentication.middleware import HRMAuthenticationMiddleware
 from authentication.models import NexoraUser, ServiceIdentity
 from authentication.permissions import IsNexoraUser
 
+USER_ID = '77777777-7777-4777-8777-777777777777'
+
 USER_DATA = {
     'valid': True,
-    'user_id': 7,
+    'user_id': USER_ID,
     'username': 'rifat',
     'email': 'rifat@example.com',
     'company_reference_id': 3,
@@ -30,12 +32,26 @@ class NexoraUserTests(TestCase):
 
     def test_carries_what_hrm_said(self):
         user = NexoraUser(USER_DATA)
-        self.assertEqual(user.id, 7)
-        self.assertEqual(user.pk, 7)
+        self.assertEqual(str(user.id), USER_ID)
+        self.assertEqual(user.pk, user.id)
         self.assertEqual(user.username, 'rifat')
         self.assertEqual(user.company_reference_id, 3)
         self.assertTrue(user.is_authenticated)
         self.assertFalse(user.is_anonymous)
+
+    def test_the_uuid_id_is_coerced_so_comparisons_hold(self):
+        # UUID('x') == 'x' is False. Without coercion an ownership check would
+        # refuse the owner their own conversation, and an ORM filter on the
+        # raw string would raise rather than return nothing.
+        import uuid
+        user = NexoraUser(USER_DATA)
+        self.assertIsInstance(user.id, uuid.UUID)
+        self.assertEqual(user.id, uuid.UUID(USER_ID))
+
+    def test_a_non_uuid_id_is_left_alone(self):
+        # So a deployment whose HRM uses integer ids still works.
+        user = NexoraUser({**USER_DATA, 'user_id': 42})
+        self.assertEqual(user.id, 42)
 
     def test_requires_an_id_and_a_username(self):
         with self.assertRaises(ValueError):
@@ -109,7 +125,7 @@ class MiddlewareTests(TestCase):
                                    HTTP_AUTHORIZATION='Bearer good-token')
         self.process(request, validate=dict(USER_DATA))
         self.assertIsInstance(request.user, NexoraUser)
-        self.assertEqual(request.user.id, 7)
+        self.assertEqual(str(request.user.id), USER_ID)
         self.assertEqual(request.auth_method, 'hrm_jwt')
 
     def test_the_token_is_kept_on_the_user_for_forwarding(self):

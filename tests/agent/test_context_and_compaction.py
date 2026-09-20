@@ -14,8 +14,11 @@ from agent.runtime import AgentRuntime
 from conversations.models import Attachment, Conversation, Message
 
 
+OWNER_ID = '11111111-1111-4111-8111-111111111111'
+
+
 def make_conversation(turns=0, **kwargs):
-    conversation = Conversation.objects.create(user_id=1, **kwargs)
+    conversation = Conversation.objects.create(user_id=OWNER_ID, **kwargs)
     for index in range(turns):
         Message.objects.create(
             conversation=conversation,
@@ -67,7 +70,7 @@ class ContextTests(TestCase):
     def test_attachment_text_is_labelled_and_bounded(self):
         conversation = make_conversation()
         attachment = Attachment(
-            conversation=conversation, uploaded_by_id=1,
+            conversation=conversation, uploaded_by_id=OWNER_ID,
             original_name='report.pdf', content_type='application/pdf',
             size_bytes=1, extracted_text='x' * 50000,
         )
@@ -80,7 +83,7 @@ class ContextTests(TestCase):
     def test_attachments_with_no_extracted_text_are_skipped(self):
         conversation = make_conversation()
         attachment = Attachment(
-            conversation=conversation, uploaded_by_id=1, original_name='photo.png',
+            conversation=conversation, uploaded_by_id=OWNER_ID, original_name='photo.png',
             content_type='image/png', size_bytes=1, extracted_text='',
         )
         self.assertEqual(attachment_context([attachment]), '')
@@ -179,7 +182,7 @@ class RuntimeHistoryTests(TestCase):
         # unrelated thread with its own connection, which cannot see this
         # test's open transaction.
         from asgiref.sync import async_to_sync
-        runtime = AgentRuntime(conversation=conversation, user=mock.Mock(id=1))
+        runtime = AgentRuntime(conversation=conversation, user=mock.Mock(id=OWNER_ID))
         return async_to_sync(runtime._load_history)()
 
     def test_history_is_capped(self):

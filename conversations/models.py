@@ -5,9 +5,15 @@ and the bookkeeping of the runs that produced them. No user, no employee, no
 company record -- those belong to HRM, and a copy here would be a second source
 of truth that is wrong the moment someone is transferred.
 
-Ownership is therefore recorded as ``user_id``: HRM's integer user id, copied
-at creation and never resolved to a name locally. Usernames change, ids do not,
+Ownership is therefore recorded as ``user_id``: HRM's user id, copied at
+creation and never resolved to a name locally. Usernames change, ids do not,
 and every access check in this service compares on the id.
+
+That id is a **UUID** -- HRM's ``User`` model has
+``id = models.UUIDField(primary_key=True)``. The company and location
+references beside it are plain integers, because those models use Django's
+default auto pk. The three are not interchangeable and the asymmetry is easy
+to get wrong from reading HRM's view alone, which just says ``user.id``.
 
 On growth, which is the whole design problem here. A chat table grows without
 bound -- one row per turn, several per turn once tool calls are stored -- and a
@@ -59,12 +65,15 @@ class Conversation(models.Model):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
 
-    # HRM's user id. Not a foreign key, and there is nothing for it to point at.
-    user_id = models.BigIntegerField(db_index=True)
+    # HRM's user id -- a UUID, not an integer. Not a foreign key, and there is
+    # nothing here for it to point at.
+    user_id = models.UUIDField(db_index=True)
 
     # The company the owner belonged to when the conversation started. Stamped
     # rather than looked up, so that transferring someone between companies
     # does not retroactively move their history into the new company's scope.
+    #
+    # An integer, unlike user_id above: HRM's Company uses the default auto pk.
     company_reference_id = models.BigIntegerField(null=True, blank=True, db_index=True)
 
     title = models.CharField(max_length=160, blank=True)
@@ -231,9 +240,15 @@ class Attachment(models.Model):
         null=True, blank=True,
     )
 
-    uploaded_by_id = models.BigIntegerField(db_index=True)
+    # A UUID, matching Conversation.user_id.
+    uploaded_by_id = models.UUIDField(db_index=True)
 
-    file = models.FileField(upload_to=attachment_upload_path)
+    # max_length raised from Django's default 100: the path below is
+    # "attachments/<uuid>/<uuid>/<uuid>", which is 122 characters. At the
+    # default, Django silently truncates the stem and appends a random suffix
+    # to make it fit -- the file still saves, but under a mangled name that no
+    # longer matches its row's id.
+    file = models.FileField(upload_to=attachment_upload_path, max_length=255)
     original_name = models.CharField(max_length=255)
     content_type = models.CharField(max_length=120)
     size_bytes = models.BigIntegerField()
