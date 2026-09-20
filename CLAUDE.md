@@ -106,6 +106,21 @@ authenticated by the same middleware as everything else.
 `attachments/<uuid>/<uuid>/<uuid>` = 122 chars; at the default Django silently
 truncated the name and appended a random suffix. It is `max_length=255` now.
 
+**Tests need `PROJECT_ENVIRONMENT=test`.** `settings_module.py` maps that env
+var to a settings module and **defaults to `dev`** — so a bare
+`manage.py test tests` runs against the dev database with the *real* mesh
+secret from `.env`, and the nine signature tests fail with 401 because they
+sign with the pinned `test-shared-mesh-secret`. That is a wrong command, not a
+broken service. `true_test` is HRM's and ERP's convention; here tests use
+`settings.test`.
+
+**The dev server must bind `0.0.0.0`.** The frontend resolves this service
+against whatever host the app was opened from, so a loopback-bound server is
+unreachable the moment the app is opened at the machine's LAN address —
+`127.0.0.1` then means the *viewer's* machine. `manage.py` rewrites a bare
+`runserver` or `runserver 8100` to `0.0.0.0:8100` (`apply_default_bind`,
+covered by `tests/runtime/`). An explicit host still wins.
+
 **Tests must prove interop, not self-consistency.**
 `tests/service_auth/reference.py` reimplements HRM's and ERP's verifiers by
 hand. If a change there is needed to make tests pass, that change must ship in

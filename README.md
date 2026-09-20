@@ -21,6 +21,12 @@ python manage.py check_mesh   # proves HRM and ERP accept our signature
 # Served by uvicorn, not gunicorn -- see _README_DOCS/NEXORA_AI.md for why.
 uvicorn nexora_ai.asgi:application --host 0.0.0.0 --port 8100 --reload
 
+# Or, for the Django dev server. Both bind every interface, so the service
+# answers on localhost and on the machine's LAN address; the frontend follows
+# whichever host the app was opened from. `runserver 127.0.0.1:8100` still
+# restricts it to loopback if that is what you want.
+python manage.py runserver          # -> 0.0.0.0:8100
+
 celery -A nexora_ai worker -l info
 celery -A nexora_ai beat -l info
 ```
