@@ -1,165 +1,119 @@
+"""Resolve the caller before the view runs.
+
+DRF would authenticate on its own, but only inside a DRF view. Doing it in
+middleware means plain Django views, the SSE streaming view and DRF views all
+agree about who is calling, and that ``request.user`` means the same thing
+everywhere. :class:`authentication.drf_auth.HRMJWTAuthentication` recognises
+the work done here and does not repeat it.
+
+Authentication failure is deliberately *not* an error at this stage: the
+request continues as anonymous with the reason recorded on it, and whatever the
+view's permission class is gets to decide. A middleware that returned 401 here
+would also 401 the health endpoint and the admin login.
 """
-HRM Authentication Middleware for Agentic AI
-
-Extracts the Bearer JWT from the Authorization header, validates it via HRM,
-and attaches an AgenticAIUser to request.user before the view is called.
-
-Paths listed in SKIP_PATHS bypass validation entirely.
-"""
-
 import logging
 
 from django.contrib.auth.models import AnonymousUser
 from django.http import JsonResponse
 from django.utils.deprecation import MiddlewareMixin
 
-from authentication.client import AuthenticationError, HRMAuthClient
-from authentication.models import AgenticAIUser
+from .client import AuthenticationError, HRMAuthClient
+from .models import NexoraUser
 
-logger    = logging.getLogger(__name__)
-auth_log  = logging.getLogger('erp.auth')   # reuse shared auth log channel
+logger = logging.getLogger('nexora_ai.auth')
+
+# Paths that never carry a Nexora identity, and for which asking HRM would be
+# pure latency: Django's own admin and static files, and the health endpoints
+# a load balancer polls every few seconds.
+SKIP_PREFIXES = (
+    '/admin/',
+    '/health',
+    '/static/',
+    '/media_files/',
+    '/favicon.ico',
+    '/robots.txt',
+)
 
 
 class HRMAuthenticationMiddleware(MiddlewareMixin):
-    """
-    Middleware that transparently authenticates every request against HRM.
-
-    After this middleware runs, every view can rely on:
-        request.user          – AgenticAIUser (authenticated) or AnonymousUser
-        request.auth_method   – 'hrm_jwt' when authenticated
-        request.auth_error    – AuthenticationError instance on failure
-    """
-
-    SKIP_PATHS = [
-        '/admin/',
-        '/health/',
-        '/static/',
-        '/media/',
-        '/favicon.ico',
-        '/robots.txt',
-    ]
+    """Attach a :class:`NexoraUser` to the request, when there is one to attach."""
 
     def process_request(self, request):
-        if self._should_skip(request.path):
+        if request.path.startswith(SKIP_PREFIXES):
             return None
 
-        # If already authenticated (e.g. Django session for admin)
-        if getattr(request, 'user', None) and getattr(request.user, 'is_authenticated', False):
+        # A session already authenticated by Django (admin) stays as it is.
+        if getattr(getattr(request, 'user', None), 'is_authenticated', False):
             return None
 
         token = self._extract_token(request)
-
         if not token:
             request.user = AnonymousUser()
-            auth_log.info(
-                "No token — anonymous request",
-                extra={
-                    'event_type': 'auth_no_token',
-                    'path': request.path,
-                    'method': request.method,
-                    'ip': self._client_ip(request),
-                },
-            )
             return None
 
         try:
-            user_data    = HRMAuthClient.validate_token(token)
-            request.user = AgenticAIUser(user_data)
-            request.auth_method = 'hrm_jwt'
-
-            auth_log.info(
-                "Authenticated: %s",
-                request.user.username,
-                extra={
-                    'event_type':  'auth_success',
-                    'username':    request.user.username,
-                    'user_id':     request.user.id,
-                    'employee_id': request.user.employee_id,
-                    'ip':          self._client_ip(request),
-                    'path':        request.path,
-                    'method':      request.method,
-                },
-            )
-
+            user_data = dict(HRMAuthClient.validate_token(token))
         except AuthenticationError as exc:
-            request.user       = AnonymousUser()
+            request.user = AnonymousUser()
             request.auth_error = exc
-            auth_log.warning(
-                "Auth failed: %s",
-                exc.message,
-                extra={
-                    'event_type':  'auth_failed',
-                    'reason':      exc.message,
-                    'status_code': exc.status_code,
-                    'ip':          self._client_ip(request),
-                    'path':        request.path,
-                    'method':      request.method,
-                },
+            logger.warning(
+                "Authentication failed: %s (%s) path=%s ip=%s",
+                exc.message, exc.status_code, request.path, self._client_ip(request),
             )
+            return None
+        except Exception:
+            # An unexpected failure here must not take the request down; the
+            # view's permission class will refuse an anonymous caller anyway.
+            request.user = AnonymousUser()
+            request.auth_error = AuthenticationError("Authentication service error", 503)
+            logger.exception("Unexpected error authenticating %s", request.path)
+            return None
 
-        except Exception as exc:
-            request.user       = AnonymousUser()
-            request.auth_error = AuthenticationError("Authentication service error")
-            auth_log.error(
-                "Auth unexpected error: %s",
-                exc,
-                extra={
-                    'event_type': 'auth_error',
-                    'ip':         self._client_ip(request),
-                    'path':       request.path,
-                },
-                exc_info=True,
-            )
-
+        user_data['_token'] = token
+        request.user = NexoraUser(user_data)
+        request.auth_method = 'hrm_jwt'
         return None
 
-    # ------------------------------------------------------------------
-
-    def _should_skip(self, path: str) -> bool:
-        return any(path.startswith(p) for p in self.SKIP_PATHS)
-
-    def _extract_token(self, request):
-        auth = request.META.get('HTTP_AUTHORIZATION', '')
-        if not auth.startswith('Bearer '):
+    @staticmethod
+    def _extract_token(request):
+        header = request.META.get('HTTP_AUTHORIZATION', '')
+        if not header:
             return None
-        token = auth[7:].strip()
-        return token or None
+        parts = header.split()
+        if len(parts) != 2 or parts[0].lower() != 'bearer':
+            return None
+        return parts[1]
 
-    def _client_ip(self, request) -> str:
-        xff = request.META.get('HTTP_X_FORWARDED_FOR')
-        if xff:
-            return xff.split(',')[0].strip()
+    @staticmethod
+    def _client_ip(request):
+        forwarded = request.META.get('HTTP_X_FORWARDED_FOR', '')
+        if forwarded:
+            return forwarded.split(',')[0].strip()
         return request.META.get('REMOTE_ADDR', 'unknown')
 
 
 class AuthenticationExceptionMiddleware(MiddlewareMixin):
-    """
-    Converts unhandled AuthenticationError exceptions into JSON 401/503 responses.
+    """Turn an auth failure into an answer the frontend can act on.
+
+    A 401 and a 503 mean very different things to a browser: the first should
+    send someone back to log in, the second should show "try again shortly" and
+    keep their draft message. Without the ``code`` field the frontend cannot
+    tell them apart, and the usual outcome is logging users out because HRM had
+    a slow minute.
     """
 
-    def process_exception(self, request, exception):
-        if not isinstance(exception, AuthenticationError):
-            return None
+    def process_response(self, request, response):
+        if response.status_code != 401:
+            return response
 
-        auth_log.error(
-            "Auth exception: %s",
-            exception.message,
-            extra={
-                'event_type':  'auth_exception',
-                'status_code': exception.status_code,
-                'path':        request.path,
-                'method':      request.method,
-                'ip':          self._client_ip(request),
-            },
-        )
+        error = getattr(request, 'auth_error', None)
+        if error is None:
+            return response
 
         return JsonResponse(
-            {'error': exception.message, 'code': 'AUTHENTICATION_FAILED'},
-            status=exception.status_code,
+            {
+                'error': error.message,
+                'code': 'AUTH_SERVICE_UNAVAILABLE' if error.status_code == 503 else 'AUTH_FAILED',
+            },
+            status=error.status_code,
         )
-
-    def _client_ip(self, request) -> str:
-        xff = request.META.get('HTTP_X_FORWARDED_FOR')
-        if xff:
-            return xff.split(',')[0].strip()
-        return request.META.get('REMOTE_ADDR', 'unknown')

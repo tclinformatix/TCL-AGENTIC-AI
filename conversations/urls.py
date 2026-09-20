@@ -1,0 +1,22 @@
+from django.urls import path
+
+from .views import (
+    AttachmentUploadView,
+    ConversationDetailView,
+    ConversationListCreateView,
+    ConversationStreamView,
+    MessageCreateView,
+)
+
+app_name = 'conversations'
+
+urlpatterns = [
+    path('conversations/', ConversationListCreateView.as_view(), name='conversation-list'),
+    path('conversations/<uuid:pk>/', ConversationDetailView.as_view(), name='conversation-detail'),
+    # Streaming and non-streaming sit side by side: the browser uses the first,
+    # and anything without a streaming reader (a script, a mobile client, a
+    # health check) uses the second rather than having to parse SSE.
+    path('conversations/<uuid:pk>/stream/', ConversationStreamView.as_view(), name='conversation-stream'),
+    path('conversations/<uuid:pk>/messages/', MessageCreateView.as_view(), name='message-create'),
+    path('attachments/', AttachmentUploadView.as_view(), name='attachment-upload'),
+]

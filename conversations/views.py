@@ -1,0 +1,388 @@
+"""The chat API.
+
+Five endpoints, and one of them is unusual enough to explain here.
+
+``ConversationStreamView`` is an **async** Django view returning
+``text/event-stream``. It stays open for the length of a model generation --
+seconds, sometimes tens of seconds -- which under a synchronous server would
+hold a worker hostage for every one of those seconds, and a handful of
+simultaneous conversations would be an outage. Under ASGI the same wait costs
+an idle coroutine. This is why the service is deployed under uvicorn and why
+that is not a matter of taste.
+
+Everything else is ordinary DRF.
+"""
+import hashlib
+import json
+import logging
+
+from asgiref.sync import async_to_sync, sync_to_async
+from django.conf import settings
+from django.http import JsonResponse, StreamingHttpResponse
+from django.shortcuts import get_object_or_404
+from django.utils.decorators import method_decorator
+from django.views import View
+from django.views.decorators.csrf import csrf_exempt
+from rest_framework import generics, status
+from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from authentication.models import NexoraUser
+
+from agent.runtime import AgentRuntime
+from authentication.permissions import IsNexoraUser
+
+from .models import Attachment, Conversation, Message
+from .serializers import (
+    AttachmentSerializer,
+    ConversationDetailSerializer,
+    ConversationListSerializer,
+    CreateMessageSerializer,
+    MessageSerializer,
+)
+from .tasks import extract_attachment_text, generate_conversation_title
+
+logger = logging.getLogger('nexora_ai.agent')
+
+
+class ConversationListCreateView(generics.ListCreateAPIView):
+    """The sidebar, and the "new chat" button.
+
+    Listing is scoped to the caller in ``get_queryset`` rather than checked
+    per object: a filter cannot be forgotten for one code path the way an
+    object-level check can, and it means another user's thread is not merely
+    refused but invisible.
+    """
+
+    permission_classes = [IsNexoraUser]
+    serializer_class = ConversationListSerializer
+
+    def get_queryset(self):
+        queryset = Conversation.objects.filter(user_id=self.request.user.id)
+        if self.request.query_params.get('include_archived') != 'true':
+            queryset = queryset.filter(status=Conversation.Status.ACTIVE)
+        # Exactly the columns the sidebar renders. The summary and the
+        # transcript are the two largest things on a conversation and neither
+        # is shown in a list.
+        return queryset.only(
+            'id', 'title', 'status', 'created_at', 'last_message_at', 'message_count',
+        )
+
+    def create(self, request, *args, **kwargs):
+        conversation = Conversation.objects.create(
+            user_id=request.user.id,
+            company_reference_id=request.user.company_reference_id,
+            title=(request.data.get('title') or '').strip()[:160],
+        )
+        return Response(
+            ConversationListSerializer(conversation).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class ConversationDetailView(generics.RetrieveDestroyAPIView):
+    """One thread. This is what "resume where you left off" reads."""
+
+    permission_classes = [IsNexoraUser]
+    serializer_class = ConversationDetailSerializer
+
+    def get_queryset(self):
+        return (
+            Conversation.objects
+            .filter(user_id=self.request.user.id)
+            .prefetch_related('messages__attachments')
+        )
+
+    def perform_destroy(self, instance):
+        # Archive rather than delete. A person clearing their sidebar has not
+        # asked to destroy the record of what they were told, and an accidental
+        # click should not be able to. Real deletion happens on retention.
+        instance.status = Conversation.Status.ARCHIVED
+        instance.save(update_fields=['status', 'updated_at'])
+
+
+class ConversationScopedView(APIView):
+    """Shared lookup for the two endpoints that add a turn."""
+
+    permission_classes = [IsNexoraUser]
+
+    def get_conversation(self, request, pk):
+        return get_object_or_404(Conversation, pk=pk, user_id=request.user.id)
+
+    def build_user_message(self, request, conversation, serializer):
+        """Persist the user's turn and bind any attachments to it."""
+        message = Message.objects.create(
+            conversation=conversation,
+            role=Message.Role.USER,
+            content=serializer.validated_data.get('content', '').strip(),
+            status=Message.Status.COMPLETE,
+        )
+
+        attachment_ids = serializer.validated_data.get('attachment_ids') or []
+        if attachment_ids:
+            # Filtered by owner and conversation, not just by id: an id is
+            # guessable enough that "attach someone else's upload to my
+            # message" must not be expressible.
+            Attachment.objects.filter(
+                id__in=attachment_ids,
+                conversation=conversation,
+                uploaded_by_id=request.user.id,
+                message__isnull=True,
+            ).update(message=message)
+
+        return message
+
+
+class MessageCreateView(ConversationScopedView):
+    """Send a message and wait for the whole reply.
+
+    The non-streaming path. Slower to first word and therefore not what the
+    browser uses, but it is the one anything scripted should call.
+    """
+
+    throttle_scope = 'nexora_ai_chat'
+
+    def post(self, request, pk):
+        conversation = self.get_conversation(request, pk)
+        serializer = CreateMessageSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        user_message = self.build_user_message(request, conversation, serializer)
+
+        runtime = AgentRuntime(
+            conversation=conversation,
+            user=request.user,
+            user_token=getattr(request.user, 'token', None),
+        )
+
+        # The runtime is async because the streaming view is; draining it here
+        # is what lets both endpoints share one implementation rather than
+        # keeping two copies of the generation logic in step.
+        #
+        # async_to_sync rather than asyncio.run, and the difference is not
+        # stylistic: asyncio.run starts a bare event loop with no asgiref
+        # context, so every sync_to_async database call inside the runtime runs
+        # on an unrelated thread with its own connection -- outside this
+        # request's transaction. async_to_sync routes those calls back to this
+        # thread, where they belong.
+        events = async_to_sync(_drain)(runtime, user_message)
+
+        error = next((e for e in events if e['event'] == 'error'), None)
+        if error:
+            return Response(
+                {'error': error['data']['message'], 'retryable': error['data']['retryable']},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        assistant = Message.objects.get(id=events[0]['data']['message_id'])
+        _maybe_title(conversation)
+
+        return Response({
+            'user_message': MessageSerializer(user_message).data,
+            'assistant_message': MessageSerializer(assistant).data,
+        }, status=status.HTTP_201_CREATED)
+
+
+async def _drain(runtime, user_message):
+    return [event async for event in runtime.stream(user_message)]
+
+
+@method_decorator(csrf_exempt, name='dispatch')
+class ConversationStreamView(View):
+    """Send a message and stream the reply token by token.
+
+    POST rather than GET, so ``EventSource`` cannot be used on the browser side
+    -- it sends no body and no ``Authorization`` header. The frontend reads the
+    response with ``fetch`` and a stream reader instead, which it has to do
+    anyway to carry the user's token.
+    """
+
+    async def post(self, request, pk):
+        user = getattr(request, 'user', None)
+        if not isinstance(user, NexoraUser) or not user.is_active or user.is_blocked:
+            # The explicit form of IsNexoraUser. A 401 rather than a 403 so the
+            # frontend's existing refresh-and-retry path handles it.
+            return JsonResponse({'error': 'Authentication required.'}, status=401)
+
+        try:
+            payload = json.loads(request.body.decode('utf-8') or '{}')
+        except (ValueError, UnicodeDecodeError):
+            return JsonResponse({'error': 'Invalid JSON.'}, status=400)
+
+        serializer = CreateMessageSerializer(data=payload)
+        if not serializer.is_valid():
+            return JsonResponse(serializer.errors, status=400)
+
+        conversation = await self._get_conversation(pk, user.id)
+        if conversation is None:
+            return JsonResponse({'error': 'Conversation not found.'}, status=404)
+
+        user_message = await self._create_user_message(conversation, user, serializer)
+
+        runtime = AgentRuntime(
+            conversation=conversation,
+            user=user,
+            user_token=getattr(user, 'token', None),
+        )
+
+        response = StreamingHttpResponse(
+            self._events(runtime, conversation, user_message),
+            content_type='text/event-stream',
+        )
+        # Without this nginx buffers the whole response and delivers it at the
+        # end, which turns a streaming UI back into a spinner -- and looks like
+        # an application bug rather than a proxy setting.
+        response['X-Accel-Buffering'] = 'no'
+        response['Cache-Control'] = 'no-cache, no-transform'
+        response['X-Nexora-Conversation'] = str(conversation.id)
+        response['X-Nexora-Message'] = str(user_message.id)
+        return response
+
+    @sync_to_async
+    def _get_conversation(self, pk, user_id):
+        # Filtered by owner, so another user's conversation is not found rather
+        # than refused -- a 404 does not confirm that the id exists.
+        return Conversation.objects.filter(pk=pk, user_id=user_id).first()
+
+    @sync_to_async
+    def _create_user_message(self, conversation, user, serializer):
+        message = Message.objects.create(
+            conversation=conversation,
+            role=Message.Role.USER,
+            content=serializer.validated_data.get('content', '').strip(),
+            status=Message.Status.COMPLETE,
+        )
+        attachment_ids = serializer.validated_data.get('attachment_ids') or []
+        if attachment_ids:
+            # By owner and conversation, not just by id: "attach someone else's
+            # upload to my message" must not be expressible.
+            Attachment.objects.filter(
+                id__in=attachment_ids,
+                conversation=conversation,
+                uploaded_by_id=user.id,
+                message__isnull=True,
+            ).update(message=message)
+        return message
+
+    async def _events(self, runtime, conversation, user_message):
+        # The id of the user's own turn goes out first, so the browser can
+        # reconcile its optimistic bubble with the stored row before any of the
+        # reply arrives.
+        yield _sse('user_message', {'message_id': str(user_message.id)})
+
+        try:
+            async for event in runtime.stream(user_message):
+                yield _sse(event['event'], event['data'])
+        except Exception:
+            logger.exception("Stream failed for conversation %s", conversation.id)
+            yield _sse('error', {
+                'message': 'The connection to the assistant was lost.',
+                'retryable': True,
+            })
+            return
+
+        await sync_to_async(_maybe_title)(conversation)
+
+
+def _sse(event, data):
+    """One SSE frame.
+
+    ``json.dumps`` on one line matters: a raw newline inside the data field
+    would terminate the frame early and the browser would receive half an
+    event.
+    """
+    return f'event: {event}\ndata: {json.dumps(data)}\n\n'
+
+
+def _maybe_title(conversation):
+    """Name an untitled thread, once, in the background.
+
+    Off the request path deliberately: naming costs another model call, and
+    nobody should wait for a sidebar label.
+    """
+    if conversation.title:
+        return
+    try:
+        generate_conversation_title.delay(str(conversation.id))
+    except Exception:
+        logger.warning("Could not queue titling for %s", conversation.id, exc_info=True)
+
+
+class AttachmentUploadView(APIView):
+    """Accept one file.
+
+    Uploaded before the message is sent, so the user can attach while still
+    typing; the attachment is bound to a message when they send it.
+    """
+
+    permission_classes = [IsNexoraUser]
+    parser_classes = [MultiPartParser, FormParser]
+    throttle_scope = 'nexora_ai_upload'
+
+    def post(self, request):
+        upload = request.FILES.get('file')
+        conversation_id = request.data.get('conversation_id')
+
+        if not upload:
+            return Response({'error': 'No file was sent.'}, status=status.HTTP_400_BAD_REQUEST)
+        if not conversation_id:
+            return Response(
+                {'error': 'conversation_id is required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        conversation = get_object_or_404(
+            Conversation, pk=conversation_id, user_id=request.user.id
+        )
+
+        if upload.size > settings.MAX_UPLOAD_BYTES:
+            limit_mb = settings.MAX_UPLOAD_BYTES // (1024 * 1024)
+            return Response(
+                {'error': f'Files must be under {limit_mb} MB.'},
+                status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            )
+
+        # An allowlist. Guessing at the bytes of an unrecognised type is how an
+        # upload endpoint becomes an interesting target.
+        if upload.content_type not in settings.ALLOWED_UPLOAD_TYPES:
+            return Response(
+                {'error': f'{upload.content_type} files are not supported.'},
+                status=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            )
+
+        pending = Attachment.objects.filter(
+            conversation=conversation, message__isnull=True,
+        ).count()
+        if pending >= settings.MAX_ATTACHMENTS_PER_MESSAGE:
+            return Response(
+                {'error': f'Up to {settings.MAX_ATTACHMENTS_PER_MESSAGE} files per message.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        digest = hashlib.sha256()
+        for piece in upload.chunks():
+            digest.update(piece)
+        upload.seek(0)
+
+        attachment = Attachment.objects.create(
+            conversation=conversation,
+            uploaded_by_id=request.user.id,
+            file=upload,
+            # Truncated, never used as a path -- see attachment_upload_path.
+            original_name=upload.name[:255],
+            content_type=upload.content_type,
+            size_bytes=upload.size,
+            checksum=digest.hexdigest(),
+        )
+
+        try:
+            extract_attachment_text.delay(str(attachment.id))
+        except Exception:
+            logger.warning(
+                "Could not queue extraction for %s", attachment.id, exc_info=True
+            )
+
+        return Response(
+            AttachmentSerializer(attachment).data, status=status.HTTP_201_CREATED
+        )

@@ -1,0 +1,269 @@
+# Nexora AI — architecture
+
+Written for: engineers working on the Nexora suite who will extend, operate or
+debug this service.
+
+---
+
+## 1. What this service is, and what it deliberately is not
+
+Nexora AI is a satellite of the Nexora mesh. It stores conversations and runs
+the agent. It has **no user table, no employee table, no company table**, and
+adding one would be a mistake: HRM is the only system in the suite that decides
+who someone is and what they may do, and a local copy is wrong the moment
+somebody is transferred.
+
+Two consequences run through the whole codebase:
+
+- Identity arrives as a dict from HRM's token-validation endpoint, wrapped in
+  `NexoraUser`. It is immutable; no code here can "fix up" a permission.
+- Anything done for a person is done **as** that person — their token travels
+  with every downstream call.
+
+---
+
+## 2. Authentication
+
+### The mesh signature
+
+Every service-to-service call in the suite proves itself the same way. Three
+headers, and an HMAC over a string built from two of them plus the body:
+
+```
+X-Service-Name       nexora_ai
+X-Timestamp          1700000000
+X-Service-Signature  HMAC-SHA256(secret, "nexora_ai:1700000000:<body>")
+```
+
+This is not a new scheme — it is what HRM's `authentication/utils/service_auth.py`
+and ERP's `sync_consumer/authentication.py` already verify in production.
+`authentication/signing.py` is the single implementation on this side, used in
+both directions.
+
+Two properties are load-bearing:
+
+- **The body is inside the signature.** Sign the exact bytes you send. The
+  gateway serialises once for this reason.
+- **The timestamp is inside the signature,** and freshness is compared as an
+  absolute difference, so a replayed request *and* a clock running ahead are
+  both refused.
+
+`tests/service_auth/reference.py` reimplements HRM's and ERP's verifiers by
+hand rather than importing ours, so the suite proves interoperability rather
+than self-consistency. **If a change there is needed to keep tests green, that
+change must ship in HRM and ERP first.**
+
+### Which secret
+
+| Signing mode | Secret | Used by |
+|---|---|---|
+| `shared` (default) | `SERVICE_AUTH_SECRET` | HRM's token validation, HRM's `ServiceAuthentication`, ERP's `sync_consumer` — i.e. essentially everything |
+| `pair` (opt in per call) | `SERVICE_SECRET_NEXORA_AI_TO_<TARGET>` | Only endpoints built on HRM's `microservice_auth` app |
+
+Passing `pair` to an endpoint expecting the shared secret produces a 401 that
+explains nothing, which is why it is per call rather than a global mode.
+
+### The three directions
+
+**Browser → Nexora AI.** `Authorization: Bearer <HRM JWT>`.
+`HRMAuthenticationMiddleware` validates it with HRM and attaches a `NexoraUser`.
+Cached in two tiers — a ~30s per-process cache in front of a ~5min Redis cache
+— and **never past the token's own expiry**, so a cache can shorten latency but
+never extend a session.
+
+**Nexora AI → HRM/ERP.** `service_gateway.client` signs the call *and* forwards
+the user's own JWT. HRM and ERP therefore apply that person's permissions and
+refuse exactly what they would refuse if the person had clicked the button
+themselves. **This service cannot become a way around a permission** — not by
+accident, and not by a tool being written carelessly later.
+
+**HRM/ERP → Nexora AI.** `authentication/service_auth.py` verifies the
+signature. These endpoints are gated on `IsMeshService`, not `IsAuthenticated`,
+because the latter would also accept a logged-in person.
+
+### Configuration that must agree across three repos
+
+| | Nexora AI | HRM | ERP |
+|---|---|---|---|
+| `SERVICE_NAME` | `nexora_ai` | `hrm` | `erp_service` |
+| `ALLOWED_SERVICES` | `["hrm","erp_service"]` | must include `nexora_ai` | must include `nexora_ai` |
+| `SERVICE_AUTH_SECRET` | identical in all three | | |
+
+After changing any of them: `python manage.py check_mesh`.
+
+---
+
+## 3. Conversation storage
+
+A chat table grows without bound, and a naive design throttles the database
+twice: once by writing constantly, once by reading ever-longer histories to
+build ever-longer prompts. Four things prevent that.
+
+**Writes are per turn, not per token.** A streaming reply is accumulated in
+memory and written once on completion. A row or an `UPDATE` per token would be
+thousands of writes for one answer.
+
+**Reads are indexed for the only two queries that exist** — the sidebar
+(`user_id, status, -last_message_at`) and one thread in order
+(`conversation, created_at`). Neither is ever a sort over a growing table.
+`message_count` is denormalised because the trigger check reads it every turn.
+
+**Old turns are compacted, not re-read.** Past
+`CONVERSATION_COMPACT_AFTER_MESSAGES` turns, a Celery task folds the older ones
+into `Conversation.summary` and advances `summary_through`. The prompt then
+carries that summary plus the most recent `CONVERSATION_KEEP_RECENT_MESSAGES`
+turns verbatim, so **prompt cost stops growing with thread length** while the
+model still knows what the conversation has been about.
+
+> Nothing is deleted. The user still scrolls back through their real messages —
+> only what the *model* is shown gets compacted. Compaction is idempotent and
+> restartable: it recomputes from `summary_through` forward.
+
+**Whole threads expire.** `purge_expired_conversations` deletes past
+`CONVERSATION_RETENTION_DAYS`, in batches so a first run does not take one
+enormous lock.
+
+### Sessions and resuming
+
+A conversation *is* the session — there is no separate concept and no
+server-side session state. The panel remembers the last conversation id in
+`localStorage` and reopens it; a resumed conversation therefore works from
+another device and survives a restart. Deleting a thread archives it rather
+than destroying it: clearing a sidebar is not a request to destroy the record
+of what someone was told.
+
+---
+
+## 4. Streaming, and why ASGI
+
+The chat endpoint returns `text/event-stream` and stays open for the length of
+a generation — seconds, sometimes tens of seconds. Under a synchronous server
+that holds a worker for every one of those seconds, and a handful of
+simultaneous conversations is an outage. Under ASGI the same wait costs an idle
+coroutine. **This is why the service runs under uvicorn, and it is not a matter
+of taste.**
+
+`ConversationStreamView` is a plain async Django view, not DRF: DRF 3.17 has no
+async handler support, so an async generator inside an `APIView` only appears to
+work. Authentication still comes from the same middleware every other endpoint
+uses.
+
+Two non-obvious details:
+
+- `X-Accel-Buffering: no`, or nginx buffers the whole reply and delivers it at
+  the end — turning a streaming UI back into a spinner that looks like an
+  application bug.
+- A disconnect is a **cancellation, not a loss**: the partial text is saved and
+  the turn marked `cancelled`.
+
+The browser cannot use `EventSource` (GET only, no custom headers), so it POSTs
+with `fetch` and reads the body as a stream. See `src/utils/nexoraAiApi.js`.
+
+---
+
+## 5. Swapping the model backend
+
+Nothing above `agent/providers/` knows which backend is configured.
+
+```env
+LLM_PROVIDER=openai_compatible
+LLM_BASE_URL=https://api.openai.com/v1
+LLM_API_KEY=...
+LLM_MODEL=...
+```
+
+| Provider | Covers |
+|---|---|
+| `ollama` (default) | Self-hosted Ollama, native `/api/chat` |
+| `openai_compatible` | OpenAI, vLLM, LiteLLM, Together, Groq, Ollama's `/v1` |
+| `echo` | No model at all; streams the input back. For tests and for exercising the UI without a model server. |
+
+**Adding one** — subclass `LLMProvider`, implement `stream_chat` and `health`,
+call `register_provider`. Nothing else changes.
+
+> An Anthropic provider is the obvious next one and is deliberately not written
+> yet: it should use the official `anthropic` SDK rather than hand-rolled HTTP,
+> and adding that dependency to a service configured for a local model would be
+> carrying weight nobody is using. When wanted it is one file —
+> `pip install anthropic`, an `AnthropicProvider` whose `stream_chat` wraps
+> `client.messages.stream(...)`, one `register_provider` call.
+
+---
+
+## 6. Keeping the server calm
+
+| Concern | What does it |
+|---|---|
+| A slow HRM taking us down with it | Circuit breaker per service, per process. 5xx trips it; **4xx does not** — a permission denial must not take a healthy HRM out of service for everyone. |
+| Retry storms | Only idempotent verbs retry. A failed POST may have been applied before the connection dropped — retrying one risks approving a leave request twice. |
+| Auth traffic to HRM | Two-tier cache, bounded by token expiry. |
+| Prompt cost growing forever | Context cap + rolling compaction (§3). |
+| Big files blocking replies | Extraction is a Celery task, optionally on its own queue (`CELERY_FILES_QUEUE`). |
+| Workers hoarding tasks | `prefetch_multiplier=1`, `acks_late`, `max_tasks_per_child=200`. |
+| Redis down | Cache set to `IGNORE_EXCEPTIONS`; token validation falls back to asking HRM. Slower, still correct. |
+
+Redis database allocation across the whole suite is documented in
+`nexora_ai/redis_config.py` — keep it current, it is the only written record.
+
+---
+
+## 7. Deploying
+
+`.github/workflows/deploy.yml`, on push to `production`, mirroring HRM's.
+
+The server needs, once:
+
+- `/root/ai-api.tclinformatix` with a `venv` and a filled-in `.env`
+- systemd `nexora-ai.tclinformatix.socket` + `.service` running
+  **uvicorn** (`nexora_ai.asgi:application`), not gunicorn
+- nginx for `ai-api.tclinformatix.com`, with **`proxy_buffering off`** on the
+  chat route — otherwise SSE is buffered and nothing streams
+- supervisor programs `nexora-ai-celery-worker` and `nexora-ai-celery-beat`
+- GitHub secrets: `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`, `VPS_PORT`
+
+One deliberate difference from HRM's workflow: this runs
+`makemigrations --check --dry-run` and **fails** if a model changed without its
+migration committed. HRM runs `makemigrations` on the server, which generates
+migrations that exist only on that box — so the next developer to run it locally
+produces a conflicting one.
+
+`register_ai_schedules` runs on every deploy because `django_celery_beat` reads
+its schedule from the database: a periodic task exists only if something creates
+the row. Two of HRM's had never been created in production and the jobs they
+drive had silently never run.
+
+---
+
+## 8. Ops commands
+
+```bash
+python manage.py check_mesh            # can we reach HRM and ERP, do they accept us
+python manage.py register_ai_schedules # create/refresh periodic tasks
+curl .../health/                       # liveness: this process only
+curl .../health/ready/                 # readiness: + database
+curl .../health/mesh/                  # model backend + breaker state (slow; not for polling)
+```
+
+`/health/` deliberately does **not** consult HRM: a probe that did would take
+this service out of rotation whenever HRM hiccuped, turning one service's bad
+minute into two services' outage.
+
+---
+
+## 9. Where the agent work attaches
+
+Not implemented — by design, this pass was structural.
+
+- **`agent/tools/registry.py`** — `ToolSpec` declares `mutating` (a writing
+  tool is never executed off the model's own initiative; the runtime asks the
+  person first) and `ToolContext` carries `user_token`, so a handler's obvious
+  path is to act as the person and the awkward one is to act as the service.
+- **`agent/runtime.py`** — the loop goes between the provider returning
+  `TOOL_CALLS` and the next request. Today such a request is logged and
+  **never silently executed**.
+- **`conversations.AgentRun`** — records what the agent *did*: which tools,
+  with what, and whether the user was asked. Adding that later without a place
+  to put it is how a system ends up unable to explain its own actions.
+- **`authentication/token_vault.py`** — a user's token reaching a Celery task
+  goes by opaque handle through Redis, never in task arguments (which land in
+  the broker and result backend) and never in Postgres.

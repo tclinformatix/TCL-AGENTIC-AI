@@ -1,0 +1,323 @@
+"""The chat API, including the session/resume behaviour."""
+import asyncio
+import json
+from unittest import mock
+
+from django.test import AsyncClient, TestCase, TransactionTestCase, override_settings
+from django.urls import reverse
+
+from authentication.models import NexoraUser
+from conversations.models import Conversation, Message
+
+USER_DATA = {
+    'valid': True,
+    'user_id': 11,
+    'username': 'asha',
+    'company_reference_id': 4,
+    'permissions': [],
+    'groups': [],
+}
+OTHER_USER = {**USER_DATA, 'user_id': 99, 'username': 'someone-else'}
+
+
+class AuthenticatedAPITestCase(TestCase):
+    """Base that makes the client speak as a validated HRM user."""
+
+    user_data = USER_DATA
+
+    def setUp(self):
+        patcher = mock.patch('authentication.middleware.HRMAuthClient.validate_token')
+        self.validate = patcher.start()
+        self.addCleanup(patcher.stop)
+        self.validate.return_value = dict(self.user_data)
+
+        drf_patcher = mock.patch('authentication.drf_auth.HRMAuthClient.validate_token')
+        self.drf_validate = drf_patcher.start()
+        self.addCleanup(drf_patcher.stop)
+        self.drf_validate.return_value = dict(self.user_data)
+
+        self.auth = {'HTTP_AUTHORIZATION': 'Bearer test-token'}
+
+    def as_other_user(self):
+        self.validate.return_value = dict(OTHER_USER)
+        self.drf_validate.return_value = dict(OTHER_USER)
+
+
+class ConversationTests(AuthenticatedAPITestCase):
+
+    def test_create_a_conversation(self):
+        response = self.client.post(
+            reverse('conversations:conversation-list'), **self.auth
+        )
+        self.assertEqual(response.status_code, 201)
+        conversation = Conversation.objects.get(id=response.json()['id'])
+        self.assertEqual(conversation.user_id, 11)
+
+    def test_company_is_stamped_at_creation(self):
+        # Not looked up later: transferring someone between companies must not
+        # retroactively move their history into the new company's scope.
+        self.client.post(reverse('conversations:conversation-list'), **self.auth)
+        self.assertEqual(Conversation.objects.get().company_reference_id, 4)
+
+    def test_list_shows_only_my_conversations(self):
+        Conversation.objects.create(user_id=11, title='Mine')
+        Conversation.objects.create(user_id=99, title='Not mine')
+
+        response = self.client.get(reverse('conversations:conversation-list'), **self.auth)
+        titles = [row['title'] for row in response.json()['results']]
+        self.assertEqual(titles, ['Mine'])
+
+    def test_another_users_conversation_is_not_found(self):
+        # Not merely refused: a 404 does not confirm that the id exists.
+        theirs = Conversation.objects.create(user_id=99, title='Theirs')
+        response = self.client.get(
+            reverse('conversations:conversation-detail', args=[theirs.id]), **self.auth
+        )
+        self.assertEqual(response.status_code, 404)
+
+    def test_detail_returns_the_transcript_so_a_session_can_resume(self):
+        conversation = Conversation.objects.create(user_id=11, title='Yesterday')
+        Message.objects.create(conversation=conversation, role='user', content='hello')
+        Message.objects.create(conversation=conversation, role='assistant', content='hi')
+
+        response = self.client.get(
+            reverse('conversations:conversation-detail', args=[conversation.id]), **self.auth
+        )
+        messages = response.json()['messages']
+        self.assertEqual([m['content'] for m in messages], ['hello', 'hi'])
+
+    def test_archived_conversations_are_hidden_by_default(self):
+        Conversation.objects.create(user_id=11, title='Old', status='archived')
+        Conversation.objects.create(user_id=11, title='Current')
+
+        response = self.client.get(reverse('conversations:conversation-list'), **self.auth)
+        self.assertEqual([r['title'] for r in response.json()['results']], ['Current'])
+
+        response = self.client.get(
+            reverse('conversations:conversation-list') + '?include_archived=true', **self.auth
+        )
+        self.assertEqual(len(response.json()['results']), 2)
+
+    def test_delete_archives_rather_than_destroys(self):
+        # Clearing the sidebar is not a request to destroy the record of what
+        # someone was told.
+        conversation = Conversation.objects.create(user_id=11)
+        self.client.delete(
+            reverse('conversations:conversation-detail', args=[conversation.id]), **self.auth
+        )
+        conversation.refresh_from_db()
+        self.assertEqual(conversation.status, 'archived')
+        self.assertTrue(Conversation.objects.filter(id=conversation.id).exists())
+
+
+@override_settings(LLM_PROVIDER='echo')
+class MessageTests(AuthenticatedAPITestCase):
+
+    def setUp(self):
+        super().setUp()
+        from agent.providers.registry import reset_instances
+        reset_instances()
+        self.addCleanup(reset_instances)
+        self.conversation = Conversation.objects.create(user_id=11)
+        self.url = reverse('conversations:message-create', args=[self.conversation.id])
+
+    def test_sending_a_message_stores_both_turns(self):
+        response = self.client.post(
+            self.url, data=json.dumps({'content': 'hello there'}),
+            content_type='application/json', **self.auth,
+        )
+        self.assertEqual(response.status_code, 201)
+        roles = list(
+            Message.objects.filter(conversation=self.conversation)
+            .order_by('created_at').values_list('role', flat=True)
+        )
+        self.assertEqual(roles, ['user', 'assistant'])
+
+    def test_the_assistant_turn_is_marked_complete(self):
+        self.client.post(
+            self.url, data=json.dumps({'content': 'hi'}),
+            content_type='application/json', **self.auth,
+        )
+        assistant = Message.objects.get(conversation=self.conversation, role='assistant')
+        self.assertEqual(assistant.status, 'complete')
+        self.assertIn('hi', assistant.content)
+        self.assertIsNotNone(assistant.completed_at)
+
+    def test_activity_and_count_move(self):
+        before = self.conversation.last_message_at
+        self.client.post(
+            self.url, data=json.dumps({'content': 'hi'}),
+            content_type='application/json', **self.auth,
+        )
+        self.conversation.refresh_from_db()
+        self.assertGreater(self.conversation.last_message_at, before)
+        self.assertEqual(self.conversation.message_count, 2)
+
+    def test_an_empty_message_is_refused(self):
+        response = self.client.post(
+            self.url, data=json.dumps({'content': '   '}),
+            content_type='application/json', **self.auth,
+        )
+        self.assertEqual(response.status_code, 400)
+
+    def test_cannot_post_into_someone_elses_conversation(self):
+        theirs = Conversation.objects.create(user_id=99)
+        response = self.client.post(
+            reverse('conversations:message-create', args=[theirs.id]),
+            data=json.dumps({'content': 'hello'}),
+            content_type='application/json', **self.auth,
+        )
+        self.assertEqual(response.status_code, 404)
+
+
+@override_settings(LLM_PROVIDER='echo')
+class StreamingTests(TransactionTestCase):
+    """The SSE endpoint.
+
+    ``TransactionTestCase`` and ``AsyncClient`` rather than the usual pair,
+    because the view is a genuine async view: it reaches the database through
+    ``sync_to_async``, which runs on a worker thread with its own connection,
+    and that thread cannot see rows held inside a ``TestCase``'s uncommitted
+    transaction. Slower, and the only way to exercise the real path.
+    """
+
+    def setUp(self):
+        patcher = mock.patch('authentication.middleware.HRMAuthClient.validate_token')
+        self.validate = patcher.start()
+        self.addCleanup(patcher.stop)
+        self.validate.return_value = dict(USER_DATA)
+
+        from agent.providers.registry import reset_instances
+        reset_instances()
+        self.addCleanup(reset_instances)
+
+        self.async_client = AsyncClient()
+        self.conversation = Conversation.objects.create(user_id=11)
+        self.url = reverse('conversations:conversation-stream', args=[self.conversation.id])
+
+    def stream(self, content='hello world'):
+        async def run():
+            response = await self.async_client.post(
+                self.url, data=json.dumps({'content': content}),
+                content_type='application/json',
+                headers={'authorization': 'Bearer test-token'},
+            )
+            body = b''
+            async for piece in response.streaming_content:
+                body += piece
+            return response, body.decode()
+
+        return asyncio.run(run())
+
+    def test_response_is_an_event_stream(self):
+        response, _ = self.stream()
+        self.assertEqual(response['Content-Type'], 'text/event-stream')
+
+    def test_proxy_buffering_is_disabled(self):
+        # Without this nginx delivers the whole reply at the end, which turns a
+        # streaming UI back into a spinner.
+        response, _ = self.stream()
+        self.assertEqual(response['X-Accel-Buffering'], 'no')
+
+    def test_the_stream_reports_the_user_turn_first(self):
+        # So the browser can reconcile its optimistic bubble before any of the
+        # reply arrives.
+        _, body = self.stream()
+        self.assertTrue(body.startswith('event: user_message\n'))
+
+    def test_the_stream_carries_start_deltas_and_done(self):
+        _, body = self.stream()
+        self.assertIn('event: start\n', body)
+        self.assertIn('event: delta\n', body)
+        self.assertIn('event: done\n', body)
+
+    def test_deltas_arrive_in_pieces(self):
+        _, body = self.stream()
+        self.assertGreater(body.count('event: delta\n'), 1)
+
+    def test_each_frame_has_json_on_a_single_line(self):
+        # A raw newline inside the data field terminates the frame early and
+        # the browser receives half an event.
+        _, body = self.stream(content='line one\nline two')
+        for frame in body.strip().split('\n\n'):
+            data_line = [ln for ln in frame.split('\n') if ln.startswith('data: ')][0]
+            json.loads(data_line[6:])
+
+    def test_the_reply_is_persisted_after_streaming(self):
+        self.stream(content='remember this')
+        assistant = Message.objects.get(conversation=self.conversation, role='assistant')
+        self.assertEqual(assistant.status, 'complete')
+        self.assertIn('remember this', assistant.content)
+
+    def test_an_unauthenticated_stream_is_refused(self):
+        async def run():
+            return await self.async_client.post(
+                self.url, data=json.dumps({'content': 'hi'}),
+                content_type='application/json',
+            )
+        self.assertEqual(asyncio.run(run()).status_code, 401)
+
+    def test_cannot_stream_into_someone_elses_conversation(self):
+        theirs = Conversation.objects.create(user_id=99)
+
+        async def run():
+            return await self.async_client.post(
+                reverse('conversations:conversation-stream', args=[theirs.id]),
+                data=json.dumps({'content': 'hi'}),
+                content_type='application/json',
+                headers={'authorization': 'Bearer test-token'},
+            )
+        self.assertEqual(asyncio.run(run()).status_code, 404)
+
+
+class AttachmentTests(AuthenticatedAPITestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.conversation = Conversation.objects.create(user_id=11)
+        self.url = reverse('conversations:attachment-upload')
+
+    def upload(self, name='notes.txt', content=b'hello', content_type='text/plain'):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        upload = SimpleUploadedFile(name, content, content_type=content_type)
+        return self.client.post(
+            self.url,
+            {'file': upload, 'conversation_id': str(self.conversation.id)},
+            **self.auth,
+        )
+
+    def test_a_text_file_is_accepted(self):
+        response = self.upload()
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()['original_name'], 'notes.txt')
+
+    def test_an_unsupported_type_is_refused(self):
+        response = self.upload(name='run.sh', content=b'#!/bin/sh', content_type='application/x-sh')
+        self.assertEqual(response.status_code, 415)
+
+    @override_settings(MAX_UPLOAD_BYTES=10)
+    def test_an_oversized_file_is_refused(self):
+        response = self.upload(content=b'x' * 100)
+        self.assertEqual(response.status_code, 413)
+
+    def test_cannot_upload_into_someone_elses_conversation(self):
+        theirs = Conversation.objects.create(user_id=99)
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        response = self.client.post(
+            self.url,
+            {
+                'file': SimpleUploadedFile('a.txt', b'x', content_type='text/plain'),
+                'conversation_id': str(theirs.id),
+            },
+            **self.auth,
+        )
+        self.assertEqual(response.status_code, 404)
+
+    def test_the_browsers_filename_does_not_choose_the_storage_path(self):
+        # Attacker-controlled text must not pick where a file lands.
+        response = self.upload(name='../../../etc/passwd')
+        self.assertEqual(response.status_code, 201)
+        from conversations.models import Attachment
+        attachment = Attachment.objects.get()
+        self.assertNotIn('..', attachment.file.name)
+        self.assertIn(str(attachment.id), attachment.file.name)
