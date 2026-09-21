@@ -209,10 +209,19 @@ class Message(models.Model):
         max_length=16, choices=Status.choices, default=Status.COMPLETE
     )
 
-    # Filled once the agent loop exists. Present now so the shape of a stored
-    # turn does not change under a migration later.
     tool_calls = models.JSONField(null=True, blank=True)
     tool_call_id = models.CharField(max_length=64, blank=True)
+
+    # What the turn actually did, beside what it said: which tools were offered,
+    # which ran, what each returned, and any sentence the grounding gate
+    # suppressed before it reached the user (see agent/grounding.py).
+    #
+    # Stored rather than only logged, because the suppression count is a
+    # product metric, not a debugging aid. It answers "how often does the
+    # configured model try to claim an action it did not take", which is how
+    # you learn that a model is too small for the job -- from a query, before a
+    # user learns it from a fabricated leave application.
+    grounding = models.JSONField(null=True, blank=True)
 
     # What produced this, for cost accounting and for telling apart answers
     # from different models after a provider switch.

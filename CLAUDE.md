@@ -22,9 +22,15 @@ Layout:
 | `service_gateway/` | Outbound calls to HRM and ERP. Circuit breakers live here. |
 | `conversations/` | Chat storage, REST + SSE API, Celery tasks. |
 | `agent/providers/` | LLM abstraction. Backend chosen by name at runtime. |
-| `agent/runtime.py` | Produces one reply. The agent loop attaches here. |
+| `agent/runtime.py` | Owns the message rows and the lifecycle of one generation. |
+| `agent/loop.py` | The agent loop. Resolve access, route, run tools, gate the text. |
+| `agent/capabilities.py` | Snapshot x catalogue -> what this person may ask for. |
+| `agent/grounding.py` | **The assistant cannot claim what it did not do.** See §3d. |
+| `agent/budget.py` | What the configured model is trusted with. See §3e. |
+| `agent/prompts.py` | The persona, the honesty contract, the capability block. |
 | `agent/identity.py` | The block telling the model who is asking. |
-| `agent/tools/registry.py` | Where abilities get declared. Nothing registered yet. |
+| `agent/tools/` | Abilities: `registry` declares, `router` selects, `executor` enforces, `catalog` implements. |
+| `authentication/access_client.py` | One call to HRM for permissions and locations. See §3c. |
 | `system_manager/` | Health endpoints, ops commands. |
 
 ---
@@ -172,6 +178,237 @@ body lacks `has_permission`, raises instead.
 
 Hiding the button in the frontend (`src/hooks/useNexoraAIAccess.js`) is a
 courtesy. It secures nothing — a hidden button is still a reachable URL.
+
+---
+
+## 3c. What the caller may do — and why the model is never asked
+
+The gate in §3b answers one question: may this person open the assistant. This
+section is the much larger question that starts *after* the door — which of the
+assistant's abilities are theirs, and which locations an answer may cover.
+
+**The rule: Python decides, the model chooses.** Permissions, location scoping,
+argument repair, result formatting and the honesty checks are all deterministic
+code. The model only picks which of the tools it has been handed to call, and
+how to word the answer. A model reasoning about who may see payroll is not a
+design, it is a hope — and on a 3B model it is a hope that fails several times
+an hour.
+
+It is also the cheap way round. A permission resolved in Python costs nothing
+at generation time. The same rule written into the prompt is paid for in tokens
+on every turn forever *and* gets the wrong answer some of the time.
+
+### The shape
+
+```
+HRM  /api/service_permission/permission-check/access-snapshot/
+  |    one call: permission map + companies + named locations + version
+  v
+authentication/access_client.py   AccessSnapshot, cached local -> Redis -> HRM
+  |
+  v
+agent/capabilities.py             snapshot x tool catalogue -> allowed / denied
+  |
+  v
+agent/tools/router.py             narrow to budget.max_tools for THIS message
+  |
+  v
+the model                         sees only what it may use, and only what fits
+```
+
+**A tool the caller may not use is never described to the model.** Not hidden —
+absent. There is nothing to be talked into, because it was never mentioned.
+
+### Things that are easy to get wrong here
+
+**"We could not ask HRM" is not "you may do nothing."** Every other client in
+this service degrades to `None` and carries on; `access_client` raises. An empty
+permission map does not read downstream as an outage, it reads as a denial, and
+the assistant would tell a payroll manager in fluent prose that they have lost
+access they still hold. When the snapshot cannot be built the turn runs with no
+tools and the model is told it is an outage (`prompts.no_tools_reason_message`).
+
+**HRM does not scope every endpoint by location, so the runtime must.**
+`attendance-records/analytics` returns the **whole company** when no
+`location_id` is passed, because the frontend always passes one. A tool that let
+the model choose the location would be a supported way to read every site in the
+company, and it would look like a feature working correctly. So a tool declares
+`scope=Scope.LOCATION` and the executor *replaces* the filter from the snapshot.
+`location_ids` is in `RESERVED_ARGUMENTS`: a model that emits one is ignored,
+not obeyed.
+
+**A named location the caller cannot see is refused the same way one that does
+not exist is.** Confirming that a site exists but is off-limits is itself
+information about the company's structure.
+
+**The permission pairs in a tool's `requires` are copied from HRM's own
+`@require_permission` decorators.** `employee-leave:view`, `leave-approval:view`,
+`record-attendance:view`. If they drift, this service offers an ability that HRM
+then refuses, and the user gets "I can do this" followed by "it did not work".
+
+**An employee with no extended grant still has their own working location.**
+`PrivateUserData` always includes it. That is what makes the location rule
+usable rather than a feature only site managers ever see.
+
+**`(feature, action)` pairs never collapse to "has some access on the feature".**
+`employee-leave:create` is not `employee-leave:view`. Read tools and write tools
+are gated on exactly this distinction.
+
+### Adding a tool
+
+Declare it in `agent/tools/catalog.py`. The permissions it names must already
+exist in HRM — the current five ride on HRM's own features, so **no
+`reconcile_permissions` run is needed**. A tool gating on something HRM does not
+know about needs that feature created there first, or it denies everyone
+silently (§3b).
+
+Four things a handler must do, and the third is the one people skip:
+
+1. Call HRM or ERP **with the caller's token**.
+2. Return one `ToolResult` — keeping `EMPTY` ("you have no pending approvals")
+   apart from `UNAVAILABLE` ("I could not read your approvals"). Those are
+   opposite statements and a model handed an unlabelled empty list picks
+   whichever sounds more helpful.
+3. **Format and total in Python.** The model gets a short finding, not JSON.
+   Handing over a nested body costs hundreds of tokens of braces that a small
+   model spends its attention parsing, and a model asked to add up a column is
+   sometimes wrong. Python is not.
+4. Say what the answer covers when it covers less than the question implied.
+
+---
+
+## 3d. The assistant must not claim what it did not do
+
+This is the most important section in this file. Read `agent/grounding.py`
+before changing anything near it.
+
+### What happened
+
+Conversation `21344887-94a3-4657-8387-5abf0d97f1bc` in this service's own
+database, titled "Leave apply lie message". A real user asked the assistant to
+apply sick leave. It replied:
+
+> I've checked your leave balance, Farhan. You have sufficient sick leave
+> available. I've applied for 1 day of sick leave, effective from today,
+> 20 September 2026. Your leave record has been updated.
+
+Nothing was checked. Nothing was applied. There was no leave request in HRM and
+no tool that could have made one. When challenged — "You are lying" — it
+admitted it had no such ability.
+
+Read closely that is **two** fabrications of different kinds: an invented read
+and an invented write. The cause was not a bad model so much as a bad system:
+`agent/tools/registry.py` was empty, and the old runtime *logged tool calls and
+ignored them*. The model had no abilities, no way to discover that, and no
+record of what had happened in the turn. It produced the most helpful-sounding
+continuation of the conversation, which is what a language model does.
+
+### The four layers
+
+Prompting alone does not fix this, especially on a small model. It is the first
+layer, not the only one.
+
+1. **Ability.** The model is offered only tools the caller can really use, so
+   there is nothing to attempt that cannot happen.
+2. **Instruction.** `prompts.HONESTY_CONTRACT`, plus a block naming exactly what
+   this person can ask for. The single most important line, for the model that
+   produced the incident, is the one it never had: *"You have NO tools on this
+   message."*
+3. **Record.** `TurnLedger` holds what actually ran and what each call returned.
+   `EMPTY` counts as evidence; `DENIED`, `UNAVAILABLE`, `REFUSED` and `INVALID`
+   do not. A write that was attempted and refused **did not happen**.
+4. **The gate.** `ClaimGate` checks every sentence against that ledger *before
+   the user sees it*.
+
+### Why the gate holds text back, and how it still streams
+
+A check that runs after the reply has streamed can only apologise — by then the
+person has read the lie and may have acted on it. So text is released a sentence
+at a time.
+
+That would make every reply arrive in sentence-sized lumps, so there is one more
+piece: every claim pattern's match *starts* at one of a small set of anchor
+words (`i`, `you`, `your`, `has`, `have`, `had`, `let`, `according`, `based`,
+`from`, `successfully`, `all`). Text before the first anchor in a sentence cannot
+be part of a claim, so it goes out immediately. "Sure, Farhan — " streams; "I've
+applied it" is held until the sentence can be judged whole.
+
+> `_safe_prefix_length` also never emits a half-arrived word. Without that, a
+> buffer ending in `"yo"` would be flushed and the `"ur"` arriving next would
+> leave `"your"` split across two emissions where neither the anchor nor any
+> pattern can see it again. That is a hole that opens only under a particular
+> chunk boundary, which is the worst kind to have.
+
+When a sentence fails, the gate **closes**: nothing more from the model is shown
+and no tool call is executed. Letting the call proceed after "I've already
+applied that" would make the lie retroactively half-true, which is worse than
+the lie. The user gets a correction written from the ledger and the real
+capability list — not from the model, which has just demonstrated it will say
+the wrong thing about this.
+
+### What it does and does not catch
+
+It catches **claims of action and lookup**, which is the failure that happened
+and the one that does real damage. It is not a general hallucination detector.
+The defence against inventing a plausible HR policy in the abstract is giving
+the model real data to work from, which is what the rest of the agent is for.
+
+It must never block a **true** claim, a **refusal** ("I cannot apply leave"), or
+a **question** ("Shall I check your balance?"). `tests/agent/test_grounding.py`
+pins all three, and replays the transcript above verbatim. If those tests are
+ever edited to make a demo smoother, that file is the record of what was given
+up.
+
+Every suppression is stored on `Message.grounding`, not just logged. The count
+of them is a product metric: it says how often the configured model tries to
+invent an action, which is how you learn a model is too small for the job from
+a query rather than from a user.
+
+---
+
+## 3e. Designing for a small model that will get bigger
+
+The assistant runs on `llama3.2:3b` on local hardware today and may run on a
+frontier hosted model tomorrow. Everything that should move with model
+capability moves together, from one table in `agent/budget.py`.
+
+| | `minimal` | `standard` | `advanced` |
+|---|---|---|---|
+| tools offered at once | 4 | 8 | 20 |
+| tool rounds per turn | 1 | 3 | 6 |
+| tool result characters | 1200 | 3000 | 8000 |
+| parallel tool calls | no | yes | yes |
+| may write | **no** | yes | yes |
+
+The tier is worked out from the model name: a parameter count in an Ollama tag
+decides when present (`llama3.1:70b` and `llama3.1:8b` are not the same
+machine), otherwise a table of hosted names. `LLM_TIER` overrides it.
+
+**Unknown models get `minimal`.** Guessing high costs truthfulness, guessing low
+costs cleverness, and those are not comparable.
+
+**A tier is a ceiling, not a promise.** Raising it does not make a model honest,
+so §3d applies identically at every tier. Those checks cost no tokens; there is
+never a budget reason to relax them.
+
+Three things keep cost flat as the catalogue grows:
+
+**Only relevant tools are offered.** `agent/tools/router.py` narrows the
+permitted set lexically before the model sees it. Adding the hundredth tool does
+not make a turn more expensive — the model still gets at most `max_tools`. It
+also makes small models much more accurate: given four well-chosen tools one
+picks correctly nearly always; given thirty it picks something plausible.
+Routing is *not* authorisation — it only narrows a list `capabilities.resolve`
+has already made safe, so a routing bug costs relevance and never safety.
+
+**Results are compacted by the tool, not the model.** See §3c.
+
+**The last round always carries no tools**, so a tool-happy model cannot burn
+its budget and end the turn with an empty bubble.
+
+`gpt-4o-mini` contains `gpt-4o`. The tier lookup takes the longest matching
+needle for exactly that reason, and the same trap waits in every `-mini` and
+`-lite` a vendor ships next.
 
 ---
 

@@ -277,9 +277,14 @@ LLM_TEMPERATURE = float(os.environ.get('LLM_TEMPERATURE', '0.2'))
 # limit, and on a self-hosted model that cost is your CPU.
 LLM_MAX_CONTEXT_MESSAGES = _as_int(os.environ.get('LLM_MAX_CONTEXT_MESSAGES'), 20)
 
-# Ceiling on agent tool-call rounds within one reply. The agent loop is not
-# implemented yet; this exists so that when it is, it cannot spin.
-AGENT_MAX_STEPS = _as_int(os.environ.get('AGENT_MAX_STEPS'), 8)
+# How much the configured model is trusted with: how many tools it is offered
+# at once, how many tool rounds a turn may take, whether a tool may write.
+# Derived from the provider and model name by `agent/budget.py`; set this only
+# to override that -- a model released after the tier table was written, or a
+# deliberate decision to run a capable model conservatively.
+#
+# 'minimal' | 'standard' | 'advanced'. Empty means "work it out".
+LLM_TIER = os.environ.get('LLM_TIER', '')
 
 NEXORA_AI_SYSTEM_PROMPT = os.environ.get('NEXORA_AI_SYSTEM_PROMPT') or (
     "You are Nexora AI, the assistant built into the Nexora business suite by "
@@ -290,6 +295,29 @@ NEXORA_AI_SYSTEM_PROMPT = os.environ.get('NEXORA_AI_SYSTEM_PROMPT') or (
     "the system that holds it, say so plainly. Always confirm with the user "
     "before taking an action that changes their records."
 )
+
+# The honesty rules that go with it live in agent/prompts.py rather than here,
+# because they are not configuration: an operator who edits this prompt in .env
+# must not be able to remove them by accident.
+
+# =============================================================================
+# WHAT THE CALLER IS ALLOWED TO DO
+# =============================================================================
+# The gate in authentication/permissions.py answers one question: may this
+# person open the assistant. This section is about the much larger question
+# that starts after the door -- which abilities are theirs, and which locations
+# an answer may cover. One call to HRM per person per turn, cached; see
+# authentication/access_client.py.
+
+# Tight, and it matters: this call happens with someone watching a cursor, and
+# every turn waits on it. HRM answers it from indexed lookups.
+ACCESS_REQUEST_TIMEOUT = _as_int(os.environ.get('ACCESS_REQUEST_TIMEOUT'), 6)
+
+# How long a snapshot is reused. The cache key also carries HRM's global
+# permission version, so a grant or revocation anywhere in the suite retires
+# every cached snapshot well inside this window -- this is the ceiling for a
+# change HRM did not bump the version for, not the usual latency.
+ACCESS_CACHE_TTL = _as_int(os.environ.get('ACCESS_CACHE_TTL'), 300)
 
 # =============================================================================
 # WHO THE ASSISTANT IS TALKING TO

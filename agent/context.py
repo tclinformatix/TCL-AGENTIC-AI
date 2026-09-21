@@ -49,7 +49,7 @@ def summary_message(conversation):
 
 
 def build_messages(history, attachments=None, conversation=None,
-                   user=None, profile=None):
+                   user=None, profile=None, system=None):
     """Turn stored rows into the message list a provider takes.
 
     ``history`` is oldest-first and already trimmed by the caller, which is the
@@ -60,8 +60,14 @@ def build_messages(history, attachments=None, conversation=None,
     the summary, so the persona is established, then the person, then what has
     been said -- and so that a long conversation cannot push the model's sense
     of who it is talking to out of the window.
+
+    ``system`` overrides the plain persona block. The agent loop passes the
+    tier-aware one from :mod:`agent.prompts`, which carries the honesty
+    contract as well; the bare :func:`system_message` remains the default so
+    the compaction task and the title task, which have no agent to run, do not
+    each have to know about budgets.
     """
-    messages = [system_message()]
+    messages = [system or system_message()]
 
     if user is not None:
         caller = identity_message(user, profile)

@@ -51,9 +51,14 @@ fails loudly instead of quietly calling the real HRM dev server.
 | `service_gateway/` | Outbound calls to HRM and ERP, with circuit breakers. |
 | `conversations/` | Chat storage and the REST + SSE API. |
 | `agent/providers/` | The LLM abstraction. Switching backend is an `.env` change. |
-| `agent/runtime.py` | Produces one reply. The agent loop attaches here. |
-| `agent/tools/registry.py` | Where the agent's abilities will be declared. |
-| `tests/` | Auth, gateway, conversations, providers, compaction. |
+| `agent/runtime.py` | Owns the message rows and the lifecycle of one generation. |
+| `agent/loop.py` | The agent loop: resolve access, route tools, run, gate the text. |
+| `agent/capabilities.py` | What this person may ask for. Resolved in Python, costs no tokens. |
+| `agent/grounding.py` | **The assistant cannot claim what it did not do.** Read this one. |
+| `agent/budget.py` | What the configured model is trusted with. One table, scales up. |
+| `agent/tools/` | The abilities: declaration, routing, execution, results. |
+| `authentication/access_client.py` | One call to HRM for the caller's permissions and locations. |
+| `tests/` | Auth, access, gateway, conversations, providers, compaction, grounding. |
 
 Architecture, the auth contract, the storage design and the deploy runbook:
 [`_README_DOCS/NEXORA_AI.md`](_README_DOCS/NEXORA_AI.md).

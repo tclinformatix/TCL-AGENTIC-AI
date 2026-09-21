@@ -149,8 +149,11 @@ class RuntimeTests(TestCase):
         runtime = AgentRuntime(
             conversation=self.conversation, user=self.user, user_token='tok'
         )
+        # Patched where the prompt is assembled, which is the agent loop --
+        # the runtime fetches the profile and hands it on, but it no longer
+        # builds the message list itself.
         with mock.patch('agent.runtime.profile_for', return_value=PROFILE):
-            with mock.patch('agent.runtime.build_messages',
+            with mock.patch('agent.loop.build_messages',
                             side_effect=build_messages) as build:
                 list(_drain(runtime))
         self.assertEqual(build.call_args.kwargs['profile'], PROFILE)
