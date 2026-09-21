@@ -1,0 +1,644 @@
+"""The leave handlers, against the shapes HRM really returns.
+
+Two kinds of thing are tested here, and the second is the reason the file is
+long.
+
+**That a handler reads HRM correctly.** Its endpoints wrap lists in several
+different envelopes, spell a related object's name three different ways, and
+paginate some responses and not others. Every one of those is a chance to
+produce an empty list and report it as "you have no leave" -- a confident,
+specific, wrong answer that looks nothing like a bug.
+
+**That a handler sends HRM the right id.** HRM's leave viewset takes a
+*LeaveRequestApproval* id on ``{pk}/approve/``, a *LeaveRequest* id on
+``bulk-action/``, and a *LeaveRequest* id again on ``{pk}/detail/``. They are
+small integers from overlapping ranges, so passing the wrong one does not raise
+-- it finds a real row belonging to somebody else. There is no assertion HRM
+can make on our behalf here, and no error we would see. Only these tests.
+"""
+from unittest import mock
+
+from django.test import SimpleTestCase
+
+from agent.budget import BUDGETS, Tier
+from agent.interactions import Kind
+from agent.tools.catalog import leave_approval, leave_hr, leave_self
+from agent.tools.registry import ToolContext
+from agent.tools.results import Status
+from authentication.access_client import AccessSnapshot
+
+MINIMAL = BUDGETS[Tier.MINIMAL]
+
+
+def a_context(**kwargs):
+    kwargs.setdefault('user', None)
+    kwargs.setdefault('user_token', 'token')
+    kwargs.setdefault('conversation_id', 'c')
+    kwargs.setdefault('company_reference_id', 4)
+    kwargs.setdefault('budget', MINIMAL)
+    kwargs.setdefault('access', AccessSnapshot(
+        username='asha',
+        permissions={'my-leave-requests': ['view', 'create', 'cancel']},
+        companies=({'id': 4, 'name': 'Tanvir Constructions Ltd'},),
+    ))
+    return ToolContext(**kwargs)
+
+
+class LeaveBalanceTests(SimpleTestCase):
+
+    def _run(self, payload):
+        with mock.patch.object(leave_self, 'get', return_value=payload):
+            return leave_self.leave_balance({'year': 2026}, a_context())
+
+    def test_the_total_is_added_up_in_python(self):
+        """Not by the model. A model asked to add a column is sometimes wrong,
+        and "sometimes" is not a property anyone wants in a leave balance."""
+        result = self._run({'data': [
+            {'policy_name': 'Casual Leave', 'usable_leave_days': 7},
+            {'policy_name': 'Sick Leave', 'usable_leave_days': 5.5},
+        ]})
+        self.assertEqual(result.status, Status.OK)
+        self.assertIn('12.5 days remaining in total', result.text)
+
+    def test_days_reserved_by_a_pending_request_are_called_out(self):
+        """HRM treats a pending request as a hard reservation. Somebody reading
+        "9 left" with 3 awaiting approval is reading a number they cannot all
+        spend."""
+        result = self._run({'data': [{
+            'policy_name': 'Casual Leave',
+            'usable_leave_days': 9,
+            'pending_leave_days': 3,
+        }]})
+        self.assertIn('3 awaiting approval', result.text)
+
+    def test_no_balance_rows_is_empty_not_zero(self):
+        """"No balance has been opened for you" and "you have zero days" are
+        different facts, and the second one sends somebody to argue with HR."""
+        result = self._run({'data': []})
+        self.assertEqual(result.status, Status.EMPTY)
+        self.assertIn('not that they have zero days', result.text)
+
+    def test_an_unreadable_shape_is_a_failure_not_an_emptiness(self):
+        result = self._run({'unexpected': 'shape'})
+        self.assertEqual(result.status, Status.UNAVAILABLE)
+
+    def test_a_paginated_response_is_unwrapped(self):
+        """HRM's v2 endpoints paginate; the rows sit under data.results."""
+        result = self._run({'data': {'count': 1, 'results': [
+            {'policy_name': 'Casual Leave', 'usable_leave_days': 4},
+        ]}})
+        self.assertEqual(result.status, Status.OK)
+        self.assertIn('Casual', result.text)
+
+    def test_the_answer_carries_a_link_the_model_did_not_write(self):
+        result = self._run({'data': [
+            {'policy_name': 'Casual Leave', 'usable_leave_days': 1},
+        ]})
+        hrefs = [ref['href'] for ref in result.references]
+        self.assertIn('/leave-management/my-leave-requests?tab=balance', hrefs)
+
+
+class ApplyForLeaveTests(SimpleTestCase):
+
+    POLICIES = {'data': [
+        {'id': 7, 'leave_type': 'Casual Leave'},
+        {'id': 9, 'leave_type': 'Sick Leave'},
+    ]}
+    PREVIEW = {'data': {
+        'leave_days': 3,
+        'can_submit': True,
+        'spans_multiple_years': False,
+        'years': [{'year': 2026, 'usable_leave_days': 12, 'days_in_year': 3,
+                   'fits': True}],
+    }}
+
+    def _preview(self, arguments, responses=None):
+        responses = responses or [self.POLICIES, self.PREVIEW]
+        with mock.patch.object(leave_self, 'get', side_effect=list(responses)):
+            return leave_self.apply_for_leave_preview(arguments, a_context())
+
+    def test_a_named_leave_type_goes_straight_to_the_confirmation(self):
+        result = self._preview({
+            'start_date': '2026-10-05', 'end_date': '2026-10-07',
+            'leave_type': 'casual',
+        })
+        self.assertEqual(result.status, Status.PROPOSED)
+        self.assertEqual(result.interaction.kind, Kind.CONFIRM)
+        self.assertIn('Casual Leave', result.interaction.summary)
+
+    def test_the_card_carries_hrms_day_count_not_ours(self):
+        """The number on the card is HRM's, computed with the company's
+        holidays and non-working days applied. Counting calendar days here
+        would be wrong every time a weekend fell inside the range."""
+        result = self._preview({
+            'start_date': '2026-10-05', 'end_date': '2026-10-07',
+            'leave_type': 'casual',
+        })
+        facts = {f.label: f.value for f in result.interaction.facts}
+        self.assertEqual(facts['Working days used'], '3')
+
+    def test_no_leave_type_asks_which_rather_than_guessing(self):
+        with mock.patch.object(leave_self, 'get', return_value=self.POLICIES):
+            result = leave_self.apply_for_leave_preview(
+                {'start_date': '2026-10-05'}, a_context(),
+            )
+        self.assertEqual(result.interaction.kind, Kind.CHOICE)
+        self.assertEqual(result.interaction.option_argument, 'leave_policy_id')
+        # Answering asks the next question, it does not apply for anything.
+        self.assertEqual(result.interaction.stage, 'preview')
+
+    def test_an_ambiguous_leave_type_asks_rather_than_picking_the_first(self):
+        """"Leave" matches both. Picking one is how somebody's unpaid leave
+        gets booked as annual."""
+        result = self._preview(
+            {'start_date': '2026-10-05', 'leave_type': 'Leave'},
+            responses=[self.POLICIES],
+        )
+        self.assertEqual(result.interaction.kind, Kind.CHOICE)
+
+    def test_a_single_day_needs_no_end_date(self):
+        result = self._preview({
+            'start_date': '2026-10-05', 'leave_type': 'sick',
+        })
+        self.assertEqual(result.status, Status.PROPOSED)
+        self.assertEqual(result.interaction.arguments['end_date'], '2026-10-05')
+
+    def test_a_backwards_range_is_refused_before_hrm_sees_it(self):
+        result = self._preview({
+            'start_date': '2026-10-07', 'end_date': '2026-10-05',
+            'leave_type': 'casual',
+        }, responses=[])
+        self.assertEqual(result.status, Status.INVALID)
+
+    def test_a_relative_date_is_resolved_here(self):
+        """A small model writes "tomorrow" into a date field. A lookup table is
+        free and correct; a prompt asking a 3B model to convert it is neither."""
+        result = self._preview({'start_date': 'tomorrow', 'leave_type': 'sick'})
+        self.assertEqual(result.status, Status.PROPOSED)
+
+    def test_a_date_it_cannot_resolve_asks_rather_than_guessing(self):
+        result = self._preview({'start_date': 'next tuesday'}, responses=[])
+        self.assertEqual(result.status, Status.INVALID)
+        self.assertIn('exact date', result.text)
+
+    def test_a_request_hrm_would_reject_is_never_offered_as_a_button(self):
+        """Showing Submit on something that will 400 leads the user to click,
+        wait, and get the refusal anyway."""
+        blocked = {'data': {
+            'can_submit': False,
+            'blocking_reason': 'This overlaps an existing leave request.',
+            'overlapping_request_id': 41,
+        }}
+        result = self._preview(
+            {'start_date': '2026-10-05', 'leave_type': 'casual'},
+            responses=[self.POLICIES, blocked],
+        )
+        self.assertEqual(result.status, Status.OK)
+        self.assertIsNone(result.interaction)
+        self.assertIn('overlaps', result.text)
+
+    def test_a_year_that_does_not_fit_becomes_a_warning(self):
+        spanning = {'data': {
+            'leave_days': 6, 'can_submit': True, 'spans_multiple_years': True,
+            'years': [
+                {'year': 2026, 'usable_leave_days': 2, 'days_in_year': 4,
+                 'fits': False, 'shortfall': 2},
+                {'year': 2027, 'usable_leave_days': 10, 'days_in_year': 2,
+                 'fits': True},
+            ],
+        }}
+        result = self._preview(
+            {'start_date': '2026-12-30', 'end_date': '2027-01-04',
+             'leave_type': 'casual'},
+            responses=[self.POLICIES, spanning],
+        )
+        warnings = ' '.join(result.interaction.warnings)
+        self.assertIn('Not enough balance in 2026', warnings)
+        self.assertIn('crosses a calendar year', warnings)
+
+
+class ApprovalIdTests(SimpleTestCase):
+    """The two id spaces. See the module docstring."""
+
+    #: As ``LeaveRequestApprovalSerializer`` actually returns it: the row is a
+    #: ``LeaveRequestApproval`` with ``fields = '__all__'``, and everything a
+    #: person would recognise hangs off ``leave_request_details``. Written this
+    #: way because the invented flat version of it passed every test in this
+    #: file while the tool rendered "An employee · leave" in production.
+    QUEUE = {'data': [{
+        'id': 501,                      # LeaveRequestApproval
+        'leave_request': 88,            # LeaveRequest, as a plain FK id
+        'status': 'Pending',
+        'can_override': False,
+        'approver_type': 'Line Manager',
+        'leave_request_details': {
+            'id': 88,                   # LeaveRequest again -- must NOT win
+            'employee_id': 'TCL10104',
+            'employee_name': 'Rahim Uddin',
+            'leave_type': 'Casual Leave',
+            'start_date': '2026-10-05',
+            'end_date': '2026-10-07',
+            'days': 3,
+            'status': 'Pending',
+            'reason': 'Family matter',
+        },
+    }]}
+
+    def test_approving_one_sends_the_approval_id(self):
+        with mock.patch.object(leave_approval, 'get', return_value=self.QUEUE):
+            card = leave_approval.approve_leave_preview(
+                {'employee': 'Rahim'}, a_context(),
+            )
+        self.assertEqual(card.interaction.arguments['approval_id'], 501)
+
+        with mock.patch.object(leave_approval, 'post', return_value={}) as sent:
+            leave_approval.approve_leave(
+                card.interaction.arguments, a_context(),
+            )
+        path = sent.call_args[0][0]
+        self.assertIn('/501/approve/', path)
+        self.assertNotIn('/88/', path)
+
+    def test_bulk_sends_leave_request_ids(self):
+        with mock.patch.object(leave_approval, 'get', return_value=self.QUEUE):
+            card = leave_approval.bulk_leave_decision_preview(
+                {'action': 'approve'}, a_context(),
+            )
+        # The options a user ticks are LeaveRequest ids, because that is what
+        # bulk-action takes -- the opposite of the single-approve route.
+        self.assertEqual(
+            [o.id for o in card.interaction.options if o.id.isdigit()], ['88'],
+        )
+
+        with mock.patch.object(leave_approval, 'post', return_value={}) as sent:
+            leave_approval.bulk_leave_decision(
+                {'action': 'approve', 'selected': ['88']}, a_context(),
+            )
+        self.assertEqual(sent.call_args[0][2]['leave_request_ids'], [88])
+
+    def test_the_deep_link_uses_the_request_id(self):
+        """The screen is addressed by request, not by approval row."""
+        with mock.patch.object(leave_approval, 'get', return_value=self.QUEUE):
+            result = leave_approval.pending_leave_approvals({}, a_context())
+        hrefs = [ref['href'] for ref in result.references]
+        self.assertIn('/leave-management/employee-leave-management/88', hrefs)
+
+
+class RejectingTests(SimpleTestCase):
+
+    QUEUE = ApprovalIdTests.QUEUE
+
+    def test_rejecting_asks_for_a_reason_because_hrm_requires_one(self):
+        with mock.patch.object(leave_approval, 'get', return_value=self.QUEUE):
+            card = leave_approval.reject_leave_preview(
+                {'employee': 'Rahim'}, a_context(),
+            )
+        self.assertEqual(card.interaction.kind, Kind.INPUT)
+        required = [f.name for f in card.interaction.fields if f.required]
+        self.assertEqual(required, ['comments'])
+
+    def test_rejecting_without_a_reason_is_refused_here_not_by_hrm(self):
+        with mock.patch.object(leave_approval, 'post') as sent:
+            result = leave_approval.reject_leave(
+                {'approval_id': 501, 'comments': '  '}, a_context(),
+            )
+        self.assertEqual(result.status, Status.INVALID)
+        sent.assert_not_called()
+
+    def test_a_bulk_rejection_needs_a_reason_too(self):
+        with mock.patch.object(leave_approval, 'post') as sent:
+            result = leave_approval.bulk_leave_decision(
+                {'action': 'reject', 'selected': ['88']}, a_context(),
+            )
+        self.assertEqual(result.status, Status.INVALID)
+        sent.assert_not_called()
+
+
+class BulkOutcomeTests(SimpleTestCase):
+
+    def test_a_partial_outcome_is_reported_as_one(self):
+        """HRM applies these one at a time in their own savepoints, so some
+        succeeding and some not is normal. "Approved" would be a lie to the two
+        people whose leave was not."""
+        response = {'data': {
+            'action': 'approve', 'total': 3, 'succeeded': 1, 'failed': 2,
+            'results': [
+                {'leave_request_id': 1, 'employee_name': 'A', 'success': True,
+                 'message': 'Done'},
+                {'leave_request_id': 2, 'employee_name': 'B', 'success': False,
+                 'message': 'It is not your turn to act on this request'},
+                {'leave_request_id': 3, 'employee_name': 'C', 'success': False,
+                 'message': 'Leave request already Approved.'},
+            ],
+        }}
+        with mock.patch.object(leave_approval, 'post', return_value=response):
+            result = leave_approval.bulk_leave_decision(
+                {'action': 'approve', 'selected': ['1', '2', '3']}, a_context(),
+            )
+        self.assertIn('Approved 1 of 3', result.text)
+        self.assertIn('2 could not be done', result.text)
+        self.assertIn('not your turn', result.text)
+
+    def test_nothing_ticked_writes_nothing(self):
+        with mock.patch.object(leave_approval, 'post') as sent:
+            result = leave_approval.bulk_leave_decision(
+                {'action': 'approve', 'selected': []}, a_context(),
+            )
+        self.assertEqual(result.status, Status.INVALID)
+        sent.assert_not_called()
+
+    def test_the_checkbox_list_is_capped_by_the_tier(self):
+        rows = {'data': [
+            {'id': 500 + i, 'leave_request_id': i, 'employee_name': f'E{i}',
+             'leave_start_date': '2026-10-05', 'leave_end_date': '2026-10-05'}
+            for i in range(1, 30)
+        ]}
+        with mock.patch.object(leave_approval, 'get', return_value=rows):
+            card = leave_approval.bulk_leave_decision_preview(
+                {'action': 'approve'}, a_context(),
+            )
+        picks = [o for o in card.interaction.options if o.id.isdigit()]
+        self.assertEqual(len(picks), MINIMAL.max_bulk_items)
+        self.assertIn('on the approvals screen',
+                      ' '.join(card.interaction.warnings))
+
+    def test_nothing_is_preselected(self):
+        """"Approve all my pending leave" is said loosely. A card that arrives
+        pre-ticked turns a loose sentence into fourteen approvals on one click.
+        """
+        with mock.patch.object(leave_approval, 'get',
+                               return_value=ApprovalIdTests.QUEUE):
+            card = leave_approval.bulk_leave_decision_preview(
+                {'action': 'approve'}, a_context(),
+            )
+        self.assertEqual(card.interaction.fields, ())
+
+
+class WhoIsOnLeaveTests(SimpleTestCase):
+
+    #: As ``dashboard/providers/workforce.py`` builds it: ``_leave_row``
+    #: spells the person ``name`` and the dates ``from``/``to``, adds
+    #: ``returns_on`` (the day *after* the leave ends), and ``by_department``
+    #: is a ``{label: count}`` mapping rather than a list of rows.
+    SUMMARY = {'data': {
+        'as_of': '2026-10-05',
+        'on_leave_today': 2,
+        'starting_within_7_days': 3,
+        'people': [
+            {'record_id': 88, 'employee_id': 'TCL10104', 'name': 'Rahim Uddin',
+             'department': 'Finance', 'designation': 'Officer',
+             'leave_type': 'Casual Leave', 'status': 'Approved',
+             'from': '2026-10-05', 'to': '2026-10-07', 'days': 3,
+             'returns_on': '2026-10-08', 'reason': 'Family matter'},
+            {'record_id': 89, 'employee_id': 'TCL10110', 'name': 'Asha Begum',
+             'department': 'Finance', 'designation': 'Analyst',
+             'leave_type': 'Sick Leave', 'status': 'Approved',
+             'from': '2026-10-04', 'to': '2026-10-05', 'days': 2,
+             'returns_on': '2026-10-06', 'reason': 'Unwell'},
+        ],
+        'by_department': {'Finance': 2},
+    }}
+
+    def test_a_date_is_passed_as_as_of(self):
+        with mock.patch.object(leave_hr, 'get',
+                               return_value=self.SUMMARY) as sent:
+            leave_hr.who_is_on_leave({'date': '2026-10-05'}, a_context())
+        self.assertEqual(sent.call_args[0][2]['as_of'], '2026-10-05')
+
+    def test_tomorrow_is_resolved_to_a_date(self):
+        with mock.patch.object(leave_hr, 'get',
+                               return_value=self.SUMMARY) as sent:
+            leave_hr.who_is_on_leave({'date': 'tomorrow'}, a_context())
+        self.assertRegex(sent.call_args[0][2]['as_of'], r'^\d{4}-\d{2}-\d{2}$')
+
+    def test_the_people_and_the_breakdown_are_both_reported(self):
+        with mock.patch.object(leave_hr, 'get', return_value=self.SUMMARY):
+            result = leave_hr.who_is_on_leave({}, a_context())
+        self.assertIn('2 on approved leave', result.text)
+        self.assertIn('Rahim Uddin', result.text)
+        self.assertIn('Finance: 2', result.text)
+        self.assertIn('3 more start within the next 7 days', result.text)
+
+    def test_nobody_away_is_an_answer_not_a_failure(self):
+        with mock.patch.object(leave_hr, 'get', return_value={'data': {
+            'as_of': '2026-10-05', 'on_leave_today': 0, 'people': [],
+        }}):
+            result = leave_hr.who_is_on_leave({}, a_context())
+        self.assertEqual(result.status, Status.EMPTY)
+        self.assertIn('Nobody is on approved leave', result.text)
+
+    def test_one_permitted_location_narrows_the_query(self):
+        context = a_context(location_ids=(3,))
+        with mock.patch.object(leave_hr, 'get',
+                               return_value=self.SUMMARY) as sent:
+            leave_hr.who_is_on_leave({}, context)
+        self.assertEqual(sent.call_args[0][2]['location'], 3)
+
+    def test_several_locations_leave_the_scoping_to_hrm(self):
+        """HRM's ScopeFilter applies company and location and cannot be asked
+        not to, so passing nothing means "everywhere I may see", not
+        "everywhere"."""
+        context = a_context(location_ids=(3, 4))
+        with mock.patch.object(leave_hr, 'get',
+                               return_value=self.SUMMARY) as sent:
+            leave_hr.who_is_on_leave({}, context)
+        self.assertNotIn('location', sent.call_args[0][2])
+
+
+class ApplyingForSomebodyElseTests(SimpleTestCase):
+
+    POLICIES = {'data': [{'id': 7, 'leave_type': 'Casual Leave'}]}
+    PREVIEW = {'data': {'leave_days': 2, 'can_submit': True, 'years': []}}
+
+    def test_the_card_warns_that_it_skips_two_approval_stages(self):
+        """HRM sets created_by_hr, which suppresses the line-manager and
+        department-head rows entirely. An HR user clicking a form has no other
+        way to find that out."""
+        with mock.patch.object(leave_hr, 'get',
+                               side_effect=[self.POLICIES, self.PREVIEW]):
+            card = leave_hr.apply_leave_for_employee_preview({
+                'employee_id_ref': 'TCL10104',
+                'start_date': '2026-10-05',
+                'end_date': '2026-10-06',
+                'leave_type': 'casual',
+            }, a_context())
+        self.assertIn('skips the line manager',
+                      ' '.join(card.interaction.warnings))
+
+    def test_the_employee_is_named_on_the_card(self):
+        with mock.patch.object(leave_hr, 'get',
+                               side_effect=[self.POLICIES, self.PREVIEW]):
+            card = leave_hr.apply_leave_for_employee_preview({
+                'employee_id_ref': 'TCL10104',
+                'start_date': '2026-10-05',
+                'leave_type': 'casual',
+            }, a_context())
+        self.assertIn('TCL10104', card.interaction.title)
+
+    def test_no_employee_is_refused_rather_than_defaulted_to_the_caller(self):
+        """Silently filing it for the caller instead would be the worst
+        available outcome: a leave request in the wrong person's name."""
+        result = leave_hr.apply_leave_for_employee_preview(
+            {'start_date': '2026-10-05'}, a_context(),
+        )
+        self.assertEqual(result.status, Status.INVALID)
+
+
+class ItSaysWhichLeaveTests(SimpleTestCase):
+    """That the answer names the thing it is about.
+
+    Every assertion here is one word appearing in a sentence, which looks like
+    the least interesting kind of test in this file. It is here because its
+    absence shipped.
+
+    The handlers read HRM's fields by trying several spellings in turn and
+    falling back to a generic word when none match -- ``'Leave'``, ``'An
+    employee'``, ``'—'``. That is the right behaviour for a field that is
+    genuinely missing, and it is indistinguishable from the behaviour when
+    every spelling is *wrong*: no exception, no empty list, no log line. The
+    balance tool answered "Leave: 5 days remaining" four times over, with four
+    correct numbers, for as long as it took somebody to look at it and say that
+    is not an answer.
+
+    The fixtures above are now copied from HRM's serialisers, so what these add
+    is the part the older tests left out: they asserted the *numbers* were
+    right, and never that the row said what kind of leave it was.
+    """
+
+    def test_the_balance_names_each_kind_of_leave(self):
+        payload = {'data': [
+            {'policy_name': 'Casual Leave', 'usable_leave_days': 7,
+             'annual_leave_entitlement': 10, 'total_used_days': 3},
+            {'policy_name': 'Sick Leave', 'usable_leave_days': 5},
+        ]}
+        with mock.patch.object(leave_self, 'get', return_value=payload):
+            result = leave_self.leave_balance({'year': 2026}, a_context())
+
+        self.assertIn('Casual Leave', result.text)
+        self.assertIn('Sick Leave', result.text)
+        # The fallback must not appear as a label. Asserted explicitly because
+        # the failure is not an absence -- it is a plausible word in its place.
+        self.assertNotIn('- Leave:', result.text)
+
+    def test_the_approval_queue_names_the_person_and_the_leave(self):
+        with mock.patch.object(leave_approval, 'get',
+                               return_value=ApprovalIdTests.QUEUE):
+            result = leave_approval.pending_leave_approvals({}, a_context())
+
+        self.assertIn('Rahim Uddin', result.text)
+        self.assertIn('Casual Leave', result.text)
+        self.assertIn('3 day(s)', result.text)
+        self.assertNotIn('An employee', result.text)
+
+    def test_an_approval_card_names_the_person_and_the_leave(self):
+        """The card matters more than the line: it is what a write is
+        confirmed against, and "Approve This employee's leave?" over a blank
+        date range is a button nobody can answer responsibly."""
+        # Named, because an unqualified "approve" deliberately shows the queue
+        # to choose from rather than guessing whose leave is meant.
+        with mock.patch.object(leave_approval, 'get',
+                               return_value=ApprovalIdTests.QUEUE):
+            result = leave_approval.approve_leave_preview(
+                {'employee': 'Rahim'}, a_context(),
+            )
+
+        card = result.interaction
+        facts = {fact.label: fact.value for fact in card.facts}
+        self.assertIn('Rahim Uddin', card.title)
+        self.assertEqual(facts['Leave type'], 'Casual Leave')
+        self.assertEqual(facts['Days'], '3')
+        self.assertNotIn('—', facts['Dates'])
+
+    def test_who_is_on_leave_names_people_and_when_they_are_back(self):
+        with mock.patch.object(leave_hr, 'get',
+                               return_value=WhoIsOnLeaveTests.SUMMARY):
+            result = leave_hr.who_is_on_leave({}, a_context())
+
+        self.assertIn('Rahim Uddin', result.text)
+        self.assertIn('Casual Leave', result.text)
+        # `returns_on`, not the last day off: somebody reading "back 2026-10-07"
+        # for leave that ends on the 7th expects them at their desk that day.
+        self.assertIn('back 2026-10-08', result.text)
+        self.assertIn('Finance: 2', result.text)
+
+    def test_a_missing_field_still_falls_back_rather_than_raising(self):
+        """The fallback is right when a field is genuinely absent. Keeping that
+        working is why the fix was more spellings, not fewer."""
+        with mock.patch.object(leave_self, 'get',
+                               return_value={'data': [{'usable_leave_days': 2}]}):
+            result = leave_self.leave_balance({'year': 2026}, a_context())
+        self.assertEqual(result.status, Status.OK)
+        self.assertIn('Leave:', result.text)
+
+
+class PolicyListEnvelopeTests(SimpleTestCase):
+    """The envelope HRM's eligible-policy endpoints actually use.
+
+    Both of them build their response with
+    ``MetadataBuilder.add_employee_eligible_leave_policies(key="leave", ...)``,
+    which nests the list under ``{"leave": {"count", "next", "results"}}``.
+    The handlers looked under ``leave_policies``/``leave_types``/``data`` and
+    found nothing.
+
+    What made that costly rather than merely wrong was the line that read
+    ``rows(...) or []``. ``rows`` returns ``None`` for "I could not read this"
+    and ``[]`` for "there is genuinely nothing", precisely so the two can be
+    told apart -- and ``or []`` threw that away. So an unparsed response became
+    "you have no leave types available to you", and the assistant told somebody
+    with three of them to go and speak to their HR administrator.
+
+    Both halves are pinned here: the key, and the refusal to turn an outage
+    into an emptiness.
+    """
+
+    ENVELOPE = {'leave': {'count': 2, 'next': None, 'results': [
+        {'id': 7, 'leave_type': 'Casual Leave', 'leave_days_per_year': 10},
+        {'id': 8, 'leave_type': 'Medical Leave', 'leave_days_per_year': 14},
+    ]}}
+
+    def test_leave_types_reads_the_metadata_builder_envelope(self):
+        with mock.patch.object(leave_self, 'get', return_value=self.ENVELOPE):
+            result = leave_self.leave_types({}, a_context())
+
+        self.assertEqual(result.status, Status.OK)
+        self.assertIn('Casual Leave', result.text)
+        self.assertIn('Medical Leave', result.text)
+
+    def test_applying_finds_the_policies_rather_than_refusing(self):
+        with mock.patch.object(leave_self, 'get', return_value=self.ENVELOPE):
+            choices, problem = leave_self._policy_choices(a_context())
+
+        self.assertIsNone(problem)
+        self.assertEqual(
+            choices,
+            [{'id': '7', 'label': 'Casual Leave'},
+             {'id': '8', 'label': 'Medical Leave'}],
+        )
+
+    def test_applying_for_somebody_else_reads_the_same_envelope(self):
+        with mock.patch.object(leave_hr, 'get', return_value=self.ENVELOPE):
+            choices, problem = leave_hr._eligible_policies(a_context(), 'TCL10104')
+
+        self.assertIsNone(problem)
+        self.assertEqual([c['label'] for c in choices],
+                         ['Casual Leave', 'Medical Leave'])
+
+    def test_an_unreadable_response_is_not_reported_as_having_none(self):
+        """The distinction ``or []`` destroyed. Somebody told they have no
+        leave types goes and argues with HR about a parsing bug."""
+        with mock.patch.object(leave_self, 'get', return_value={'unexpected': 1}):
+            _choices, problem = leave_self._policy_choices(a_context())
+
+        self.assertIsNotNone(problem)
+        self.assertIn('could not be read', problem)
+        self.assertNotIn('no leave types', problem)
+
+    def test_a_genuinely_empty_list_still_says_so(self):
+        """The other half: when HRM really does offer nothing, that is a
+        finding and must not be dressed up as an outage."""
+        empty_envelope = {'leave': {'count': 0, 'next': None, 'results': []}}
+        with mock.patch.object(leave_self, 'get', return_value=empty_envelope):
+            _choices, problem = leave_self._policy_choices(a_context())
+
+        self.assertIsNotNone(problem)
+        self.assertIn('no leave types', problem)

@@ -272,6 +272,17 @@ LLM_REQUEST_TIMEOUT = _as_int(os.environ.get('LLM_REQUEST_TIMEOUT'), 180)
 LLM_MAX_TOKENS = _as_int(os.environ.get('LLM_MAX_TOKENS'), 1024)
 LLM_TEMPERATURE = float(os.environ.get('LLM_TEMPERATURE', '0.2'))
 
+# How much of what earlier tool calls found is replayed into later prompts, so
+# a follow-up ("and how many of those are pending?") can be answered from the
+# rows already fetched instead of from a second guess at which tool to call.
+# Bounded on both axes: only the last few assistant turns contribute, so a
+# figure goes stale and gets looked up again rather than being quoted forever,
+# and the block itself is capped because it rides in every subsequent prompt.
+NEXORA_AI_CARRIED_FINDING_TURNS = _as_int(
+    os.environ.get('NEXORA_AI_CARRIED_FINDING_TURNS'), 3)
+NEXORA_AI_CARRIED_FINDING_CHARS = _as_int(
+    os.environ.get('NEXORA_AI_CARRIED_FINDING_CHARS'), 1500)
+
 # How many prior messages are replayed to the model. Bounded on purpose: a
 # conversation that grows without limit would grow its own prompt cost without
 # limit, and on a self-hosted model that cost is your CPU.
@@ -536,3 +547,15 @@ LOGGING = {
         },
     },
 }
+
+# =============================================================================
+# CONFIRMATION CARDS
+# =============================================================================
+# How long a proposed action stays clickable. Short on purpose: a leave preview
+# is computed against a balance, and a balance moves. A button still live an
+# hour later is one somebody clicks having forgotten what it was for, against
+# figures that have since changed. Expiry is checked when the click arrives
+# rather than by a sweeper, so this is exact rather than approximate.
+PENDING_INTERACTION_TTL = _as_int(
+    os.environ.get('PENDING_INTERACTION_TTL'), 30 * 60
+)

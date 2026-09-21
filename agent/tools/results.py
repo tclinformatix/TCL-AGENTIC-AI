@@ -20,8 +20,20 @@ from the assistant:
 ``DENIED``      the caller may not do this. Their access, not a fault.
 ``UNAVAILABLE`` HRM or ERP could not be reached. Temporary, not a denial.
 ``INVALID``     the model asked for something incoherent. Ours to fix, not theirs.
-``REFUSED``     this service declined -- a write while degraded, a location
-                outside the caller's access, a confirmation not yet given.
+``REFUSED``     this service declined -- a write while degraded, or a location
+                outside the caller's access.
+``PROPOSED``    nothing happened yet, and the user has been asked. A write tool
+                that needs confirmation returns this from its *preview*; the
+                write itself runs later, from a click, down a path the model is
+                not part of.
+
+``PROPOSED`` is the newest and the one most easily got wrong, so it is worth
+being explicit: it is **not** evidence and **not** a write. A turn that raised a
+proposal has looked nothing up and changed nothing, and
+:mod:`agent.grounding` must keep refusing "I've applied it" exactly as it would
+have before the proposal existed. The whole value of the two-phase design is
+that the gap between "offered to do it" and "did it" stays visible in the
+ledger, and collapsing ``PROPOSED`` into ``OK`` would close it.
 
 Collapsing ``EMPTY`` into ``OK`` is the mistake that sounds harmless and is
 not. "You have no pending approvals" and "I could not read your approvals" are
@@ -43,10 +55,17 @@ class Status:
     UNAVAILABLE = 'unavailable'
     INVALID = 'invalid'
     REFUSED = 'refused'
+    PROPOSED = 'proposed'
 
     #: Statuses where the tool genuinely reached the far side and got an
     #: answer. The grounding ledger treats only these as evidence that the
     #: assistant knows something.
+    #:
+    #: ``PROPOSED`` is deliberately absent. A preview call does reach HRM -- the
+    #: leave preview endpoint is a real lookup -- but what it produces is a
+    #: question put to the user, not a finding the assistant may assert. Letting
+    #: it count would license "your balance is 12 days" off the back of an
+    #: unconfirmed draft.
     EVIDENCE = frozenset({OK, EMPTY})
 
 
@@ -74,10 +93,29 @@ class ToolResult:
     #: For DENIED: which permission was missing, in HRM's vocabulary.
     missing_permissions: tuple = field(default_factory=tuple)
 
+    #: For PROPOSED: the card to put in front of the user, as built by
+    #: :mod:`agent.interactions`. Carries only what is safe to show -- the tool
+    #: name and the arguments that would run are held server-side on the
+    #: ``PendingInteraction`` row, so a click can name an option but never an
+    #: action.
+    interaction: object = None
+
+    #: Places in Nexora this answer points at, as
+    #: ``({'label': ..., 'href': ...},)`` with **relative** hrefs. Built by the
+    #: handler from ids it got back from HRM, never by the model: a model that
+    #: writes its own URLs invents leave ids, and rendering model text as markup
+    #: is the thing the frontend deliberately does not do.
+    references: tuple = field(default_factory=tuple)
+
     @property
     def is_evidence(self):
         """Did this produce knowledge the assistant may assert?"""
         return self.status in Status.EVIDENCE
+
+    @property
+    def is_proposal(self):
+        """Is this a question put to the user rather than an outcome?"""
+        return self.status == Status.PROPOSED
 
     @property
     def performed_write(self):
@@ -107,13 +145,22 @@ class ToolResult:
         return f'{self.status.upper()}: {body}'.strip()
 
     def to_log(self):
-        return {
+        record = {
             'status': self.status,
             'service': self.service,
             'mutating': self.mutating,
             'scope_note': self.scope_note,
             'missing_permissions': list(self.missing_permissions),
         }
+        # Which card was raised, so the stored turn explains why the assistant
+        # stopped and asked. Without it a proposal turn reads in the logs as a
+        # tool call that did nothing.
+        interaction_id = getattr(self.interaction, 'id', None)
+        if interaction_id:
+            record['interaction'] = str(interaction_id)
+        if self.references:
+            record['references'] = [dict(ref) for ref in self.references]
+        return record
 
 
 # -- constructors, so a handler never has to remember the field names --------
@@ -146,3 +193,21 @@ def invalid(text, **kwargs):
 
 def refused(text, **kwargs):
     return ToolResult(Status.REFUSED, text=text, **kwargs)
+
+
+def proposed(text, interaction, **kwargs):
+    """Nothing done; the user has been shown a card and asked.
+
+    ``text`` is written for the model and should say plainly that **nothing has
+    happened yet** and that the user has been asked -- a model handed a cheerful
+    summary of a draft will announce it as done. The phrasing that works is
+    imperative: "Ask them to confirm using the card shown. Do not say it is
+    submitted."
+
+    The reply the model then writes is the one sentence of this flow that has to
+    be a question or a statement of intent, and both are already safe:
+    :mod:`agent.grounding` never blocks a question, and a promise to write is
+    supported once a write tool has been offered this turn.
+    """
+    return ToolResult(Status.PROPOSED, text=text, interaction=interaction,
+                      mutating=True, **kwargs)

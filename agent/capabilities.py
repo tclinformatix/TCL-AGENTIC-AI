@@ -32,7 +32,7 @@ and one they file tickets about.
 """
 import logging
 
-from .tools.registry import Scope, all_specs
+from .tools.registry import Confirm, Scope, all_specs
 
 logger = logging.getLogger('nexora_ai.agent')
 
@@ -163,25 +163,40 @@ def _missing(spec, access):
     )
 
 
-def resolve(access, specs=None, allow_mutating=True):
+def resolve(access, specs=None, budget=None):
     """Split the catalogue into what this person may use and what they may not.
 
-    ``allow_mutating`` is the model-tier ceiling from :mod:`agent.budget`. A
-    write tool refused by the tier lands in ``denied`` with a plain reason
-    rather than vanishing, so the assistant can still say "I can't submit that
-    for you" instead of behaving as though leave requests were not a thing.
+    ``budget`` is the model-tier ceiling from :mod:`agent.budget`. A write tool
+    refused by the tier lands in ``denied`` with a plain reason rather than
+    vanishing, so the assistant can still say "I can't submit that for you"
+    instead of behaving as though leave requests were not a thing.
+
+    The write rule reads differently from how it used to, and the difference is
+    the point. A tool that asks before it writes is judged on the caller's
+    permission alone -- not on the model -- because the model cannot execute it:
+    it produces a card, and :mod:`agent.tools.confirmed` runs the write from a
+    click. Only an unconfirmed write consults the tier.
+
+    A **degraded** snapshot still refuses every write, confirmed or not. That is
+    not about trust in the model, it is that the permission list itself may be
+    out of date, and a card is only as good as the "you may do this" behind it.
     """
     allowed, denied = [], []
+    allow_direct = getattr(budget, 'allow_direct_writes', False) if budget else True
+    allow_proposals = getattr(budget, 'allow_proposals', True) if budget else True
 
     for spec in (specs if specs is not None else all_specs()):
-        if spec.mutating and (not allow_mutating or access.degraded):
-            reason = (
-                'currently unavailable while the permission service is unreachable'
-                if access.degraded else
-                'not enabled on this deployment'
-            )
-            denied.append((spec, (reason,)))
-            continue
+        if spec.mutating:
+            confirmed = spec.confirm == Confirm.ALWAYS
+            permitted = allow_proposals if confirmed else allow_direct
+            if access.degraded or not permitted:
+                reason = (
+                    'currently unavailable while the permission service is unreachable'
+                    if access.degraded else
+                    'not enabled on this deployment'
+                )
+                denied.append((spec, (reason,)))
+                continue
 
         missing = _missing(spec, access)
         if missing:

@@ -56,18 +56,40 @@ def _terms(text):
     return [w for w in _WORD.findall((text or '').lower()) if w not in _STOP]
 
 
-def score(spec, terms, recent_names=()):
+def score(spec, terms, recent_names=(), text=''):
     """How well this tool matches what was asked.
 
-    Scoring is intentionally coarse. The gap between "clearly about leave" and
-    "clearly not" is large and easy to detect; fine distinctions between two
-    leave tools are better left to the model, which has the whole sentence and
-    the conversation.
-    """
-    if not terms:
-        return 0.0
+    Coarse on single words and sharp on phrases, and the combination is
+    deliberate. Single-word scoring was enough when the catalogue held five
+    tools that were obviously about different things. It is not enough now that
+    a dozen of them are about leave: "leave" scores identically for checking a
+    balance, applying, approving and asking who is away, so on a minimal tier --
+    four tools in front of the model -- the tie is broken alphabetically, and
+    ``apply_for_leave`` wins a question about somebody's balance.
 
+    What actually separates them is the words *around* "leave": **who is on**,
+    **apply for**, **approve**, **cancel my**. So a declared phrase scores well
+    above any single word, and a tool that matches one is almost always the
+    intended one. Single-word scoring stays underneath as the fallback for
+    everything a phrase list does not anticipate.
+
+    Still not authorisation (see the module docstring). A phrase that misfires
+    costs a turn's usefulness and can cost nothing else.
+    """
     total = 0.0
+
+    # Phrases first, and scored well above single words -- this is what makes a
+    # crowded catalogue navigable. Matched against the raw message rather than
+    # the stopped terms, because the stop list removes exactly the words that
+    # make a phrase discriminating ("who is on leave" is "leave" without them).
+    haystack = f' {(text or "").lower()} '
+    for phrase in spec.phrases:
+        if phrase in haystack:
+            total += 5.0
+
+    if not terms:
+        return total
+
     haystack_name = spec.name.replace('_', ' ')
 
     for term in terms:
@@ -116,7 +138,7 @@ def select(specs, message, budget, recent_names=(), default_names=()):
         return specs
 
     terms = _terms(message)
-    scored = [(score(spec, terms, recent_names), spec) for spec in specs]
+    scored = [(score(spec, terms, recent_names, message), spec) for spec in specs]
     hits = [(value, spec) for value, spec in scored if value > 0]
 
     if not hits:

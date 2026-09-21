@@ -41,20 +41,23 @@ not make a turn more expensive — the router still hands over at most
 ``max_tools``.
 """
 import logging
+from datetime import timedelta
 
 from asgiref.sync import sync_to_async
+from django.conf import settings
 
 from authentication.access_client import AccessUnavailable, snapshot_for
 
 from . import prompts
 from .budget import budget_for
 from .capabilities import resolve
-from .context import build_messages
+from .context import build_messages, carried_findings
 from .grounding import ClaimGate, TurnLedger
 from .providers import StreamChunk
 from .tools import router
 from .tools.executor import execute
 from .tools.registry import ToolContext, tool_definitions
+from .tools.results import Status
 
 logger = logging.getLogger('nexora_ai.agent')
 
@@ -67,12 +70,18 @@ DEFAULT_TOOLS = ('leave_balance', 'my_leave_requests')
 class TurnResult:
     """What a completed turn produced, for the runtime to store."""
 
-    __slots__ = ('text', 'usage', 'ledger', 'suppressed')
+    __slots__ = ('text', 'usage', 'ledger', 'suppressed', 'blocks')
 
-    def __init__(self, text='', usage=None, ledger=None, suppressed=None):
+    def __init__(self, text='', usage=None, ledger=None, suppressed=None,
+                 blocks=None):
         self.text = text
         self.usage = usage
         self.ledger = ledger
+        #: Everything in this turn that is not prose -- the cards it raised and
+        #: the links it earned -- in the shape the message row stores and the
+        #: browser re-renders from. Kept apart from ``ledger`` because that is a
+        #: record for us and this is a record for them.
+        self.blocks = blocks or {}
         #: The fabricated sentence, if one was caught. Stored on the message so
         #: this is measurable rather than merely logged: "how often does the
         #: configured model try to invent an action" is the number that tells
@@ -90,21 +99,31 @@ class AgentLoop:
         self.conversation = conversation
         self.budget = budget_for(provider)
 
-    async def run(self, history, attachments, profile, recent_tools=()):
+    async def run(self, history, attachments, profile, recent_tools=(),
+                  message=None):
         """Yield ``{'event': ..., 'data': ...}`` and finish with a TurnResult.
 
         The final item yielded is always ``{'event': 'result', 'data':
         TurnResult}``; the runtime persists from that rather than accumulating
         deltas itself, so the stored message and the streamed one cannot
         disagree.
+
+        ``message`` is the assistant row this turn is filling in. The loop needs
+        it only so that a card it raises is attached to the bubble it was raised
+        under -- without that link a reopened thread has the right cards in the
+        wrong places.
         """
         ledger = TurnLedger()
         access, access_error = await self._load_access()
 
+        # Accumulated across tool rounds and handed to the runtime at the end,
+        # so a reopened thread shows the same cards and links the live one did.
+        references, proposals, findings = [], [], []
+
         capabilities = None
         offered = []
         if access is not None:
-            capabilities = resolve(access, allow_mutating=self.budget.allow_mutating)
+            capabilities = resolve(access, budget=self.budget)
             message_text = history[-1].content if history else ''
             offered = router.select(
                 capabilities.allowed, message_text, self.budget,
@@ -112,8 +131,12 @@ class AgentLoop:
             )
             ledger.offer(offered)
 
+        carried = carried_findings(history)
+        ledger.carried = carried is not None
+
         messages = self._build_prompt(
             history, attachments, profile, capabilities, offered, access_error,
+            carried,
         )
 
         gate = ClaimGate(ledger, capabilities)
@@ -167,19 +190,70 @@ class AgentLoop:
             messages.append(self._assistant_tool_turn(calls))
 
             for call in calls:
+                if not (call.get('name') or '').strip():
+                    # A backend that accepted a tool definition it did not
+                    # understand. The executor handles this correctly on its
+                    # own -- an unknown tool is refused, and the honesty gate
+                    # then stops the model inventing the answer it could not
+                    # look up -- so the turn stays truthful and *nothing fails*.
+                    # That is exactly why it needs saying out loud: the symptom
+                    # is a well-behaved assistant that has quietly lost every
+                    # ability it has, and there is no other line in any log
+                    # that distinguishes it from a model too small to call a
+                    # tool at all.
+                    logger.warning(
+                        "Nameless tool call in %s from %s/%s -- tools are "
+                        "probably being sent in a shape this backend does not "
+                        "understand; see agent.providers.base.normalise_tools.",
+                        self.conversation.id, self.provider.name,
+                        self.provider.model,
+                    )
                 result = await sync_to_async(execute)(
                     call, capabilities, context, self.budget
                 )
                 ledger.record(call.get('name') or '?', result)
+
+                # One condition, used twice on purpose: the model is told the
+                # rows are on screen exactly when they actually are.
+                panelled = bool(
+                    result.status in Status.EVIDENCE and result.text
+                )
                 messages.append(
                     prompts.tool_result_message(call.get('name') or 'tool',
-                                                result, self.budget)
+                                                result, self.budget,
+                                                panelled=panelled)
                 )
                 yield {'event': 'tool', 'data': {
                     'name': call.get('name'),
                     'status': result.status,
                     'scope': result.scope_note,
                 }}
+
+                if result.references:
+                    references.extend(result.references)
+
+                if panelled:
+                    # Stored so a follow-up can be answered from it rather than
+                    # from a second guess at which tool to call. The tool's own
+                    # formatted text, not the model's retelling of it: the
+                    # retelling is what dropped "(3 awaiting approval)" and left
+                    # the next question unanswerable.
+                    findings.append({
+                        'tool': call.get('name') or 'tool',
+                        'text': result.text,
+                    })
+
+                if result.status == Status.PROPOSED and result.interaction:
+                    # Stored before it is streamed. If the row cannot be
+                    # written there is nothing for a click to resolve against,
+                    # and showing a button that will 404 is worse than not
+                    # showing one -- so a failure here downgrades the turn to
+                    # prose rather than emitting the card anyway.
+                    stored = await self._store_interaction(result.interaction, message)
+                    if stored is None:
+                        continue
+                    proposals.append(stored)
+                    yield {'event': 'interaction', 'data': stored}
 
         for piece in gate.finish():
             yield {'event': 'delta', 'data': {'text': piece}}
@@ -192,11 +266,36 @@ class AgentLoop:
                 len(ledger.violations),
             )
 
+        # After the text, never before. A link rail that appears while the
+        # sentence explaining it is still arriving reads as the reply having
+        # finished early.
+        # The findings first: they are the answer, and the links are what to do
+        # about it. Both after the text, so neither arrives while the sentence
+        # explaining it is still being written.
+        if findings:
+            yield {'event': 'findings', 'data': {'items': findings}}
+
+        deduped = _unique_references(references)
+        if deduped:
+            yield {'event': 'references', 'data': {'items': deduped}}
+
+        # References only. A card's *current* state -- still open, answered,
+        # expired -- lives on the PendingInteraction row and is serialised from
+        # there, because a copy frozen into the message at streaming time would
+        # show an answered card as still awaiting an answer every time the
+        # thread was reopened.
+        blocks = {}
+        if deduped:
+            blocks['references'] = deduped
+        if findings:
+            blocks['findings'] = findings
+
         yield {'event': 'result', 'data': TurnResult(
             text=gate.emitted,
             usage=usage,
             ledger=ledger,
             suppressed=gate.violation,
+            blocks=blocks,
         )}
 
     # -- setup ------------------------------------------------------------
@@ -220,13 +319,14 @@ class AgentLoop:
             return None, str(exc)
 
     def _build_prompt(self, history, attachments, profile, capabilities,
-                      offered, access_error):
+                      offered, access_error, carried=None):
         messages = build_messages(
             history, attachments,
             conversation=self.conversation,
             user=self.user,
             profile=profile,
             system=prompts.system_message(self.budget),
+            findings=carried,
         )
 
         if capabilities is None:
@@ -250,6 +350,54 @@ class AgentLoop:
 
         return messages
 
+    @sync_to_async
+    def _store_interaction(self, interaction, message=None):
+        """Persist a card and settle whatever it replaces.
+
+        Returns the payload to stream, or ``None`` when the row could not be
+        written -- the caller then says nothing about it, because a card the
+        server cannot resolve is worse than no card.
+
+        Superseding is not tidiness. Two live cards for the same tool in one
+        thread make "yes" ambiguous, and the whole point of a card is that the
+        answer cannot be ambiguous.
+        """
+        from django.utils import timezone
+        from conversations.models import PendingInteraction
+
+        try:
+            PendingInteraction.objects.filter(
+                conversation=self.conversation,
+                tool_name=interaction.tool_name,
+                status=PendingInteraction.Status.PENDING,
+            ).update(
+                status=PendingInteraction.Status.SUPERSEDED,
+                answered_at=timezone.now(),
+            )
+
+            row = PendingInteraction.objects.create(
+                id=interaction.id,
+                conversation=self.conversation,
+                message=message,
+                user_id=self.user.id,
+                kind=interaction.kind,
+                payload=interaction.to_payload(),
+                tool_name=interaction.tool_name,
+                arguments=interaction.arguments,
+                stage=interaction.stage,
+                option_argument=interaction.option_argument,
+                expires_at=timezone.now() + timedelta(
+                    seconds=settings.PENDING_INTERACTION_TTL
+                ),
+            )
+        except Exception:
+            logger.exception("Could not store interaction for %s", self.conversation.id)
+            return None
+
+        payload = row.payload
+        payload['expires_at'] = row.expires_at.isoformat()
+        return payload
+
     @staticmethod
     def _assistant_tool_turn(calls):
         """The assistant's own "I am calling these" turn.
@@ -271,3 +419,21 @@ class AgentLoop:
             }
             for call in calls
         ])
+
+
+def _unique_references(references):
+    """First occurrence of each href wins, order preserved.
+
+    Two tools in one turn often point at the same screen -- a balance lookup and
+    a leave listing both lead to My Leave Requests -- and a rail with the same
+    chip twice looks like a bug in a way that says nothing good about the
+    figures above it.
+    """
+    seen, unique = set(), []
+    for reference in references:
+        href = (reference or {}).get('href')
+        if not href or href in seen:
+            continue
+        seen.add(href)
+        unique.append(dict(reference))
+    return unique

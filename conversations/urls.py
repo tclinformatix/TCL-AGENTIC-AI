@@ -5,6 +5,7 @@ from .views import (
     ConversationDetailView,
     ConversationListCreateView,
     ConversationStreamView,
+    InteractionRespondView,
     MessageCreateView,
 )
 
@@ -18,5 +19,12 @@ urlpatterns = [
     # health check) uses the second rather than having to parse SSE.
     path('conversations/<uuid:pk>/stream/', ConversationStreamView.as_view(), name='conversation-stream'),
     path('conversations/<uuid:pk>/messages/', MessageCreateView.as_view(), name='message-create'),
+    # Answering a card the assistant raised. The only route by which this
+    # service causes a record to change anywhere in Nexora -- see the view.
+    path(
+        'conversations/<uuid:pk>/interactions/<uuid:interaction_id>/respond/',
+        InteractionRespondView.as_view(),
+        name='interaction-respond',
+    ),
     path('attachments/', AttachmentUploadView.as_view(), name='attachment-upload'),
 ]

@@ -29,7 +29,9 @@ Layout:
 | `agent/budget.py` | What the configured model is trusted with. See §3e. |
 | `agent/prompts.py` | The persona, the honesty contract, the capability block. |
 | `agent/identity.py` | The block telling the model who is asking. |
-| `agent/tools/` | Abilities: `registry` declares, `router` selects, `executor` enforces, `catalog` implements. |
+| `agent/tools/` | Abilities: `registry` declares, `router` selects, `executor` enforces, `catalog/` implements, `confirmed` runs what a click agreed to. |
+| `agent/interactions.py` | The cards the assistant can put in front of someone. See §3f. |
+| `agent/links.py` | Where an answer points. Relative paths, built in Python, never by the model. |
 | `authentication/access_client.py` | One call to HRM for permissions and locations. See §3c. |
 | `system_manager/` | Health endpoints, ops commands. |
 
@@ -242,9 +244,17 @@ not exist is.** Confirming that a site exists but is off-limits is itself
 information about the company's structure.
 
 **The permission pairs in a tool's `requires` are copied from HRM's own
-`@require_permission` decorators.** `employee-leave:view`, `leave-approval:view`,
-`record-attendance:view`. If they drift, this service offers an ability that HRM
-then refuses, and the user gets "I can do this" followed by "it did not work".
+`@require_permission` decorators.** `my-leave-requests:view`,
+`employee-leave-management:approve`, `leave-approval:view`, `hr-dashboard:view`.
+If they drift, this service offers an ability that HRM then refuses, and the
+user gets "I can do this" followed by "it did not work".
+
+> HRM has **two generations** of leave API, with different feature names. The
+> catalogue targets the v2 router (`my-leave-requests`,
+> `employee-leave-management`) rather than the legacy `employee-leave` paths,
+> which `service_leave_management/urls.py` marks for removal — and whose
+> employee cancel endpoint calls `leave_request.delete()`, destroying the row
+> and its audit trail rather than cancelling it.
 
 **An employee with no extended grant still has their own working location.**
 `PrivateUserData` always includes it. That is what makes the location rule
@@ -262,7 +272,8 @@ exist in HRM — the current five ride on HRM's own features, so **no
 know about needs that feature created there first, or it denies everyone
 silently (§3b).
 
-Four things a handler must do, and the third is the one people skip:
+Four things a *read* handler must do, and the third is the one people skip
+(a handler that writes does a fifth thing — see §3f):
 
 1. Call HRM or ERP **with the caller's token**.
 2. Return one `ToolResult` — keeping `EMPTY` ("you have no pending approvals")
@@ -378,7 +389,14 @@ capability moves together, from one table in `agent/budget.py`.
 | tool rounds per turn | 1 | 3 | 6 |
 | tool result characters | 1200 | 3000 | 8000 |
 | parallel tool calls | no | yes | yes |
-| may write | **no** | yes | yes |
+| fields one card may ask for | 1 | 3 | 8 |
+| items a bulk card may offer | 5 | 20 | 50 |
+| may write without asking | **no** | **no** | **no** |
+
+Writing is deliberately *not* on this table any more — see §3f. A write happens
+from a click, down a path with no model in it, so model size has nothing to say
+about whether it is safe. What scales instead is how much a single card may ask
+for at once.
 
 The tier is worked out from the model name: a parameter count in an Ollama tag
 decides when present (`llama3.1:70b` and `llama3.1:8b` are not the same
@@ -409,6 +427,88 @@ its budget and end the turn with an empty bubble.
 `gpt-4o-mini` contains `gpt-4o`. The tier lookup takes the longest matching
 needle for exactly that reason, and the same trap waits in every `-mini` and
 `-lite` a vendor ships next.
+
+---
+
+## 3f. How the assistant is allowed to change things
+
+§3d is about the assistant not *claiming* what it did not do. This section is
+about it actually doing things, which arrived later and only became safe because
+§3d landed first.
+
+**The rule: the model can cause a question to be asked, and only a person can
+cause a write.**
+
+A tool that writes declares `mutating=True` and `confirm=Confirm.ALWAYS`, and
+supplies a `preview` beside its `handler`. It then runs in two phases:
+
+1. The model calls it. The executor runs **`preview`**, which returns a card —
+   an `agent.interactions.Interaction` describing exactly what would happen —
+   and a `PROPOSED` result. Nothing has been written.
+2. The person clicks. That reaches `POST /conversations/<id>/interactions/<iid>/respond/`,
+   which loads the stored row and runs **`handler`** through
+   `agent/tools/confirmed.py`. No model, no routing, no re-reading of the
+   conversation.
+
+Four things about this that are easy to get wrong.
+
+**The tier no longer gates writing, and that is not a relaxation.** It used to:
+one `allow_mutating` flag, false on `MINIMAL`, so a 3B model could not offer to
+apply for leave. That tied the wrong two things together. What a small model is
+trusted with here is the *wording of a question* — a badly worded one is
+declined, not obeyed — so `budget.allow_proposals` is true at every tier and
+`allow_direct_writes` (a write with no confirmation at all) is false at every
+tier including the best one. What the budget table scales instead is
+`max_interaction_fields`: one question at a time on a small model, a whole form
+on a large one. Same tools, same handlers, shorter conversation.
+
+**A response cannot name an action.** The card is split in half. `payload` is
+what the browser sees; `tool_name` and `arguments` stay on the
+`PendingInteraction` row and never cross the wire. A click therefore says "the
+user chose the option labelled `submit`", and there is no shape it could take
+that would say "run this other tool, for this other employee". The arguments
+stored are the executor's *cleaned, scope-applied* ones, so a model that tried
+to apply leave for somebody else has already had that dropped before the card
+exists. `tests/agent/test_interactions.py` and
+`tests/conversations/test_interaction_api.py` assert both halves.
+
+**Access is re-resolved on the click, not remembered.** A card can sit for
+thirty minutes and a permission can be revoked in that time. `confirmed.py`
+fetches a fresh snapshot and re-runs `capabilities.resolve` against it; HRM
+checks a third time, with the caller's token.
+
+**The card is settled before the reply is narrated.** If the reader disappears
+mid-stream, the write is still recorded as answered, so the button does not come
+back live and invite a second click on something that already happened. A failed
+write settles it too — the failure may have been a timeout on a call that
+landed, which is the same reasoning that stops `ServiceClient` retrying a POST.
+
+### What this buys, in one sentence
+
+`ClaimGate` now lets "I've submitted your leave request" through — and it is
+true, and provable from the ledger. The machinery built to catch the lie is what
+certifies the truth.
+
+### Multi-card flows
+
+A card may resolve into the *next question* rather than into a write
+(`Stage.PREVIEW`): *which kind of leave? → here is what that would be, confirm?*
+This is how a 3B model gets through a four-fact form without inventing two of
+them. Only the final `COMMIT` card — the one whose facts the user actually read
+— reaches a handler.
+
+### Adding a write tool
+
+Declare `mutating=True`, `confirm=Confirm.ALWAYS`, and a `preview`.
+`register_tool` refuses at import — i.e. at process start — if a mutating tool
+that requires confirmation has no preview, because the alternative is the
+executor falling through and writing off the model's own initiative.
+
+Put the numbers the user will act on **on the card**, computed by the far side
+where possible. HRM's `leave-request-preview` returns the real day count with
+the company's holidays applied and the balance for each calendar year the leave
+touches. That is what makes a confirmation worth reading rather than a
+restatement of what the user just said.
 
 ---
 
@@ -584,6 +684,14 @@ markup falls back to an overlay with a scrim.
 
 Model output is rendered as **text** in a `pre-wrap` block, never as markup. It
 is untrusted input.
+
+Cards and links sit *beside* that text, and are the same rule rather than an
+exception to it: both are structured data the server computed — an
+`Interaction` payload, a list of `{label, href}` — so rendering them into real
+elements interprets nothing the model wrote. It follows that **the assistant
+cannot author a URL**, which is what stops it linking to a leave request that
+does not exist. `agent/links.py` builds every href in Python, relative, from an
+id HRM returned.
 
 ---
 

@@ -316,20 +316,68 @@ HRM lost two jobs that way for months.
 
 ---
 
-## 9. Where the agent work attaches
+## 9. Acting, not just answering
 
-Not implemented — by design, this pass was structural.
+The assistant can change records in HRM. The rule that makes that safe is one
+sentence: **the model can cause a question to be asked, and only a person can
+cause a write.**
 
-- **`agent/tools/registry.py`** — `ToolSpec` declares `mutating` (a writing
-  tool is never executed off the model's own initiative; the runtime asks the
-  person first) and `ToolContext` carries `user_token`, so a handler's obvious
-  path is to act as the person and the awkward one is to act as the service.
-- **`agent/runtime.py`** — the loop goes between the provider returning
-  `TOOL_CALLS` and the next request. Today such a request is logged and
-  **never silently executed**.
-- **`conversations.AgentRun`** — records what the agent *did*: which tools,
-  with what, and whether the user was asked. Adding that later without a place
-  to put it is how a system ends up unable to explain its own actions.
-- **`authentication/token_vault.py`** — a user's token reaching a Celery task
-  goes by opaque handle through Redis, never in task arguments (which land in
-  the broker and result backend) and never in Postgres.
+A write tool supplies a `preview` beside its `handler`. The model's call runs
+the preview, which returns a *card* — a structured description of exactly what
+would happen — and nothing is written. The user clicks; that reaches
+`POST /conversations/<id>/interactions/<iid>/respond/`, which loads the stored
+row and runs the handler through `agent/tools/confirmed.py`, with no model
+anywhere in the path.
+
+```
+model calls apply_for_leave
+  |
+  v
+executor -> spec.preview  ->  PROPOSED + a card        (nothing written)
+  |                             |
+  |                             v
+  |                        PendingInteraction row
+  |                        payload  -> the browser
+  |                        tool_name + arguments -> stay here
+  v
+user clicks "Submit"
+  |
+  v
+/interactions/<id>/respond/  ->  confirmed.execute_confirmed
+       re-resolve access, re-check scope, then spec.handler   (written)
+  |
+  v
+one toolless model pass, narrating a ledger that holds the real result
+```
+
+Four properties worth knowing:
+
+**The tier does not gate writing.** `budget.allow_proposals` is true at every
+tier, including the 3B model this runs on today, because what a small model is
+trusted with is the wording of a question — a badly worded one is declined, not
+obeyed. `allow_direct_writes` (a write with no confirmation) is false at every
+tier including the best one. What the budget table scales is how much one card
+may ask for: one field on `minimal`, eight on `advanced`.
+
+**A response cannot name an action.** The card is split in half: `payload`
+crosses to the browser, `tool_name` and `arguments` do not. A click says "the
+user picked the option labelled `submit`" and there is no shape it could take
+that would say anything else.
+
+**The numbers on a card are the far side's.** A leave card carries HRM's own
+preview — the real day count with the company's holidays applied, and the
+balance for each calendar year the leave touches. That is what makes a
+confirmation worth reading rather than a restatement of the request.
+
+**The honesty machinery still applies, and now cuts both ways.** A `PROPOSED`
+result is not evidence and not a write, so "I've applied it" is suppressed
+exactly as before. Once a write really happens, the ledger holds it and
+`ClaimGate` lets the sentence through. The layer built to catch the lie is what
+certifies the truth.
+
+Links work the same way. `agent/links.py` builds every href in Python, relative,
+from an id HRM returned; the model never writes a URL, so it cannot link to a
+record that does not exist. The frontend renders them as chips beside the reply,
+leaving the "never render model output as markup" rule intact.
+
+Full detail, and the mistakes behind each decision, in `CLAUDE.md` §3f.

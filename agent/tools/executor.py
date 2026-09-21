@@ -1,6 +1,6 @@
 """Running one tool call, for one person.
 
-Everything between the model saying "call this" and a handler running. Five
+Everything between the model saying "call this" and a handler running. Six
 checks, in this order, and the order is the design:
 
 1. **Does the tool exist?** A model inventing a tool name is not an error
@@ -31,7 +31,18 @@ checks, in this order, and the order is the design:
    would be a supported way to read every site in the company. So the executor
    fills it in, and a location the caller may not see is refused by name.
 
-5. **Then, and only then, the handler runs** -- with the caller's token, so HRM
+5. **Does this write need asking about first?** A ``mutating`` tool declaring
+   ``Confirm.ALWAYS`` does not run its handler here at all. It runs its
+   *preview*, which returns a card and a ``PROPOSED`` result, and the write
+   waits for a click that arrives through :mod:`agent.tools.confirmed`.
+
+   This check sits after cleaning and scoping on purpose: the arguments stored
+   on the card are the ones that were just validated and narrowed, so the click
+   executes what was checked rather than what the model typed. A model that
+   asks to apply leave for somebody else has already had that argument dropped
+   by check 3 before the card exists.
+
+6. **Then, and only then, the handler runs** -- with the caller's token, so HRM
    and ERP apply that person's permissions to the same request they would have
    applied to the person clicking the button.
 
@@ -44,7 +55,7 @@ import logging
 
 from service_gateway.client import ServiceError, ServiceUnavailable
 
-from .registry import Scope, get_tool
+from .registry import Confirm, Scope, get_tool
 from .results import Status, ToolResult, invalid, refused, unavailable
 
 logger = logging.getLogger('nexora_ai.agent')
@@ -89,7 +100,7 @@ def execute(call, capabilities, context, budget):
             missing_permissions=tuple(missing),
         )
 
-    if spec.mutating and not budget.allow_mutating:
+    if spec.mutating and not _write_permitted(spec, budget):
         return refused(
             f"Writing to {spec.service.upper()} is not enabled. Tell the user you "
             f"cannot make this change and point them at the relevant Nexora screen.",
@@ -100,12 +111,25 @@ def execute(call, capabilities, context, budget):
     if problem:
         return invalid(problem, service=spec.service, mutating=spec.mutating)
 
+    context = _replace_context(context, budget=budget)
     scoped_context, scope_note, scope_problem = _apply_scope(spec, cleaned, context, capabilities)
     if scope_problem:
         return refused(scope_problem, service=spec.service, mutating=spec.mutating)
 
+    # Check six, and the one the whole two-phase design rests on: a write that
+    # needs confirmation never reaches its handler from here. It runs its
+    # preview, which produces a card, and the write waits for a click.
+    #
+    # Note where this sits -- *after* argument cleaning and scoping. The
+    # arguments stored on the card are therefore the validated, scope-applied
+    # ones, so what runs on the click is exactly what was checked when the card
+    # was built, not what the model originally typed.
+    runner = spec.handler
+    if spec.mutating and spec.confirm == Confirm.ALWAYS:
+        runner = spec.preview
+
     try:
-        result = spec.handler(cleaned, scoped_context)
+        result = runner(cleaned, scoped_context)
     except ServiceUnavailable as exc:
         logger.warning("Tool %s: %s is unreachable: %s", name, spec.service, exc)
         return unavailable(
@@ -153,9 +177,59 @@ def execute(call, capabilities, context, budget):
 
     result.service = result.service or spec.service
     result.mutating = spec.mutating
+
+    # A preview did not write, whatever it returned.
+    #
+    # This is not defensive tidying -- it closes a real hole. `performed_write`
+    # is `mutating and status == OK`, and a preview returns OK on a perfectly
+    # ordinary path: apply_for_leave reports "this cannot be submitted, it
+    # overlaps an existing request" as an OK finding, because it *is* a finding.
+    # Left as mutating, that lands in the ledger as a completed write, and
+    # ClaimGate would then let the model say "I've applied your leave" off the
+    # back of a preview that said the exact opposite.
+    #
+    # PROPOSED results keep mutating=True and are still not writes -- their
+    # status is what disqualifies them -- so the flag stays meaningful for
+    # "this tool is the kind that writes".
+    if runner is spec.preview and result.status != Status.PROPOSED:
+        result.mutating = False
+
     if scope_note and not result.scope_note:
         result.scope_note = scope_note
+
+    if result.status == Status.PROPOSED:
+        if result.interaction is None:
+            # A preview that returns PROPOSED with no card leaves the user with
+            # nothing to click and the assistant announcing a question nobody
+            # was asked. Reported as a failure rather than passed on, because
+            # the alternative is a turn that says "confirm below" below nothing.
+            logger.error("Tool %s proposed without an interaction", name)
+            return unavailable(
+                "This could not be set up. Tell the user it failed and that "
+                "nothing was changed.",
+                service=spec.service, mutating=spec.mutating,
+            )
+        # The handler wrote the card; the executor binds the action. Doing it
+        # here rather than in the handler means a preview physically cannot
+        # store arguments other than the ones that were just validated, however
+        # it was written.
+        result.interaction.tool_name = spec.name
+        result.interaction.arguments = dict(cleaned)
+
     return result
+
+
+def _write_permitted(spec, budget):
+    """May this write be offered at all, at this tier?
+
+    A confirmed write asks ``allow_proposals``; an unconfirmed one asks
+    ``allow_direct_writes``. They are different questions and were briefly the
+    same flag, which is what stopped a small model from so much as offering to
+    apply for leave.
+    """
+    if spec.confirm == Confirm.ALWAYS:
+        return getattr(budget, 'allow_proposals', False)
+    return getattr(budget, 'allow_direct_writes', False)
 
 
 # -- arguments ---------------------------------------------------------------

@@ -1,9 +1,14 @@
 """What Nexora AI stores.
 
-Only two kinds of thing live in this database: conversations (what was said)
-and the bookkeeping of the runs that produced them. No user, no employee, no
-company record -- those belong to HRM, and a copy here would be a second source
-of truth that is wrong the moment someone is transferred.
+Only three kinds of thing live in this database: conversations (what was said),
+the bookkeeping of the runs that produced them, and the questions the assistant
+has asked but not yet had answered. No user, no employee, no company record --
+those belong to HRM, and a copy here would be a second source of truth that is
+wrong the moment someone is transferred.
+
+That third kind is newer than the rest and carries the most weight per row: a
+``PendingInteraction`` is what stands between a model saying "shall I apply your
+leave?" and a leave request existing. Read its docstring before changing it.
 
 Ownership is therefore recorded as ``user_id``: HRM's user id, copied at
 creation and never resolved to a name locally. Usernames change, ids do not,
@@ -212,6 +217,17 @@ class Message(models.Model):
     tool_calls = models.JSONField(null=True, blank=True)
     tool_call_id = models.CharField(max_length=64, blank=True)
 
+    # Everything in this turn that is not prose: the reference links it earned
+    # and the id of any card it raised. Kept so that reopening a thread
+    # re-renders what the user saw, rather than a bubble whose text says
+    # "confirm below" with nothing below it.
+    #
+    # Separate from ``tool_calls`` and ``grounding`` because those are a record
+    # of what happened, read by the compaction task and by whoever is debugging
+    # a bad turn. This is presentation, read by the browser on every thread
+    # load, and merging the two would ship the grounding ledger to the client.
+    blocks = models.JSONField(null=True, blank=True)
+
     # What the turn actually did, beside what it said: which tools were offered,
     # which ran, what each returned, and any sentence the grounding gate
     # suppressed before it reached the user (see agent/grounding.py).
@@ -313,6 +329,159 @@ class Attachment(models.Model):
 
     def __str__(self):
         return self.original_name
+
+
+class PendingInteraction(models.Model):
+    """A question the assistant asked, and privately, what answering it does.
+
+    The row exists because a click has to be able to cause a write without the
+    browser being able to say *what* write. So it is split down the middle:
+
+    * ``payload`` is what the user was shown, and it is the only half the
+      browser ever receives.
+    * ``tool_name`` and ``arguments`` are what runs, and they never leave this
+      process. They are the executor's cleaned, scope-applied arguments --
+      already checked against the caller's permissions and narrowed to the
+      locations they may see -- captured at the moment the card was built.
+
+    A response therefore names an option id and some declared field values, and
+    that is the entire vocabulary available to it. There is no way to express
+    "run this other tool", "for this other employee", or "with these other
+    dates", because the wire format has no slot for any of them. An attacker
+    holding a valid session can choose a different button of the ones they were
+    offered; that is the whole of the attack surface, and it is the same thing
+    they could do by looking at the screen and clicking.
+
+    Two rules keep the table honest:
+
+    **A card expires.** ``expires_at`` is short by design. A leave preview is
+    computed against a balance, and a balance moves; a button still live
+    tomorrow is one somebody clicks having forgotten what it was for. An expired
+    row is refused with a sentence saying so, never silently run.
+
+    **A card is superseded.** Raising a new proposal for the same tool in the
+    same conversation settles the older ones. Without it a thread accumulates
+    live buttons, and "yes" becomes ambiguous in exactly the way this design
+    exists to prevent -- the second question's answer applying to the first
+    question's action.
+    """
+
+    class Status(models.TextChoices):
+        PENDING = 'pending', 'Waiting for the user'
+        ANSWERED = 'answered', 'Answered'
+        # Declined, by the option every card carries whether or not it
+        # declared one.
+        CANCELLED = 'cancelled', 'Declined'
+        EXPIRED = 'expired', 'Expired'
+        # A newer card for the same tool replaced it.
+        SUPERSEDED = 'superseded', 'Superseded'
+
+    #: The only status a response may act on. Everything else is settled, and a
+    #: settled card must not run: that is what makes a double-click, a replayed
+    #: request and a stale browser tab all harmless.
+    #:
+    #: Deliberately out here rather than inside ``Status``. Django's
+    #: ``TextChoices`` is an Enum, and a tuple assigned in its body becomes a
+    #: member rather than a constant -- which fails at import with a message
+    #: about strings that says nothing about what is wrong.
+    OPEN_STATUSES = (Status.PENDING,)
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    conversation = models.ForeignKey(
+        Conversation, on_delete=models.CASCADE, related_name='interactions'
+    )
+    # The assistant turn that raised it, so the card renders under the right
+    # bubble when a thread is reopened.
+    message = models.ForeignKey(
+        Message, on_delete=models.CASCADE, related_name='interactions',
+        null=True, blank=True,
+    )
+
+    # HRM's user id, matching Conversation.user_id. Denormalised rather than
+    # reached through the conversation because every lookup filters on it, and
+    # an ownership check that needs a join is one somebody eventually writes
+    # without the join.
+    user_id = models.UUIDField(db_index=True)
+
+    kind = models.CharField(max_length=16)
+    # What the browser sees. Safe to serialise wholesale.
+    payload = models.JSONField(default=dict)
+
+    # -- the half that never crosses the wire ----------------------------
+    tool_name = models.CharField(max_length=64)
+    arguments = models.JSONField(default=dict)
+    # Whether answering this commits the action or asks the next question. A
+    # multi-card flow -- which leave type? then: here is what that would be,
+    # confirm? -- is how a small model gets through a four-fact form, and only
+    # the last card in the chain reaches a handler. See agent.interactions.Stage.
+    stage = models.CharField(max_length=16, default='commit')
+    # The argument name the chosen option id is recorded under, when the choice
+    # *is* the answer: picking a leave type means leave_policy_id='7'.
+    option_argument = models.CharField(max_length=64, blank=True)
+
+    status = models.CharField(
+        max_length=16, choices=Status.choices, default=Status.PENDING, db_index=True
+    )
+    chosen_option = models.CharField(max_length=64, blank=True)
+    # The declared field values the user supplied. Stored as given, after
+    # validation, so a rejection reason is recoverable from the row.
+    response = models.JSONField(null=True, blank=True)
+    # The ToolResult log from running it. What makes the row an audit record
+    # rather than a piece of UI state.
+    result = models.JSONField(null=True, blank=True)
+
+    # Set by the client, unique across the table. A double-click, a retried
+    # request after a dropped connection, or a refresh mid-write all arrive
+    # carrying the same key, and the second one is answered from the row rather
+    # than applied again. Without it, "approve" is one flaky network away from
+    # being two approvals -- and HRM's own client deliberately does not retry
+    # POSTs for the same reason.
+    idempotency_key = models.CharField(max_length=64, unique=True, null=True, blank=True)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    answered_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            # The only two queries: this conversation's open cards (to supersede
+            # them when a new one is raised), and this user's open cards.
+            models.Index(
+                fields=['conversation', 'status'], name='interaction_conv_status',
+            ),
+            models.Index(
+                fields=['user_id', 'status'], name='interaction_user_status',
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.kind} for {self.tool_name} ({self.status})'
+
+    @property
+    def is_open(self):
+        """Can this still be answered?
+
+        Expiry is evaluated here rather than by a sweeper, because a sweeper
+        that has not run yet would leave a stale card answerable -- and the one
+        moment it matters is exactly the moment somebody is clicking it.
+        """
+        if self.status not in PendingInteraction.OPEN_STATUSES:
+            return False
+        return timezone.now() < self.expires_at
+
+    def settle(self, status, *, option='', response=None, result=None):
+        """Close the card. Idempotent by the caller checking ``is_open`` first."""
+        self.status = status
+        self.chosen_option = option or self.chosen_option
+        if response is not None:
+            self.response = response
+        if result is not None:
+            self.result = result
+        self.answered_at = timezone.now()
+        self.save(update_fields=[
+            'status', 'chosen_option', 'response', 'result', 'answered_at',
+        ])
 
 
 class AgentRun(models.Model):

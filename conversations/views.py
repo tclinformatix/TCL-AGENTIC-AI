@@ -39,13 +39,16 @@ from authentication.permissions import (
     user_has_ai_access,
 )
 
-from .models import Attachment, Conversation, Message
+from agent.tools.confirmed import execute_confirmed
+
+from .models import Attachment, Conversation, Message, PendingInteraction
 from .serializers import (
     AttachmentSerializer,
     ConversationDetailSerializer,
     ConversationListSerializer,
     ConversationRenameSerializer,
     CreateMessageSerializer,
+    InteractionResponseSerializer,
     MessageSerializer,
 )
 from .tasks import (
@@ -124,7 +127,7 @@ class ConversationDetailView(generics.RetrieveUpdateDestroyAPIView):
         queryset = Conversation.objects.filter(user_id=self.request.user.id)
         if self.request.method == 'PATCH':
             return queryset
-        return queryset.prefetch_related('messages__attachments')
+        return queryset.prefetch_related('messages__attachments', 'messages__interactions')
 
     def perform_update(self, serializer):
         """Record that the name is now theirs, not the model's.
@@ -348,6 +351,169 @@ class ConversationStreamView(View):
             return
 
         await sync_to_async(_maybe_title)(conversation)
+
+
+@method_decorator(csrf_exempt, name='dispatch')
+class InteractionRespondView(View):
+    """Answer a card the assistant raised.
+
+    The only route in this service by which a record anywhere in Nexora can
+    change, and the shape of it is the point: what the browser sends is an
+    option id and some declared field values. It cannot name a tool, an
+    employee, a date or an amount, because there is no field for any of those.
+    What runs comes from the stored ``PendingInteraction`` row, which holds the
+    arguments the executor validated when the card was built.
+
+    An async Django ``View`` rather than DRF, for the same reason as
+    ``ConversationStreamView``: the reply is streamed, and DRF 3.17 dispatches
+    synchronously, so an async generator inside an ``APIView`` only appears to
+    work.
+
+    Ordering is deliberate and worth reading once, because it is what makes a
+    dropped connection survivable:
+
+    1. Run the action.
+    2. Settle the row -- **before** any narration.
+    3. Then narrate.
+
+    If the reader disappears between 2 and 3 the write is still recorded as
+    answered, so the card does not come back live and invite a second click on
+    an action that already happened. The user loses a sentence, not their leave
+    balance.
+    """
+
+    async def post(self, request, pk, interaction_id):
+        user = getattr(request, 'user', None)
+        if not isinstance(user, NexoraUser) or not user.is_active or user.is_blocked:
+            return JsonResponse({'error': 'Authentication required.'}, status=401)
+
+        try:
+            allowed = await sync_to_async(user_has_ai_access)(user)
+        except PermissionServiceUnavailable as exc:
+            return JsonResponse({'error': str(exc.detail)}, status=exc.status_code)
+        if not allowed:
+            return JsonResponse(
+                {'error': 'You do not have access to Nexora AI.'}, status=403
+            )
+
+        try:
+            payload = json.loads(request.body.decode('utf-8') or '{}')
+        except (ValueError, UnicodeDecodeError):
+            return JsonResponse({'error': 'Invalid JSON.'}, status=400)
+
+        serializer = InteractionResponseSerializer(data=payload)
+        if not serializer.is_valid():
+            return JsonResponse(serializer.errors, status=400)
+
+        conversation = await self._get_conversation(pk, user.id)
+        if conversation is None:
+            return JsonResponse({'error': 'Conversation not found.'}, status=404)
+
+        # Filtered by owner *and* conversation. Somebody else's card is not
+        # found rather than refused -- a 403 would confirm the id exists.
+        interaction = await self._get_interaction(
+            interaction_id, conversation, user.id,
+        )
+        if interaction is None:
+            return JsonResponse({'error': 'Interaction not found.'}, status=404)
+
+        key = (serializer.validated_data.get('idempotency_key') or '').strip()
+        replay = await self._replay(key, interaction) if key else None
+        if replay is not None:
+            # The same click arriving twice: a double tap, a retry after a
+            # dropped connection, a refresh mid-write. Answered from the row.
+            # Doing anything else here means approving the same leave twice,
+            # which is precisely what `ServiceClient` refuses to risk by not
+            # retrying POSTs.
+            return JsonResponse(replay, status=200)
+
+        outcome = await sync_to_async(execute_confirmed)(
+            interaction,
+            user,
+            getattr(user, 'token', None),
+            serializer.validated_data['option_id'],
+            serializer.validated_data.get('values'),
+        )
+
+        if outcome.status == PendingInteraction.Status.PENDING:
+            # The answer did not fit the question -- a required field left
+            # empty, an option that was not offered. The card stays live so it
+            # can be answered properly, and nothing is narrated.
+            return JsonResponse({'error': outcome.message}, status=400)
+
+        await self._settle(interaction, outcome, key)
+
+        runtime = AgentRuntime(
+            conversation=conversation,
+            user=user,
+            user_token=getattr(user, 'token', None),
+        )
+
+        response = StreamingHttpResponse(
+            self._events(runtime, conversation, outcome),
+            content_type='text/event-stream',
+        )
+        response['X-Accel-Buffering'] = 'no'
+        response['Cache-Control'] = 'no-cache, no-transform'
+        response['X-Nexora-Conversation'] = str(conversation.id)
+        return response
+
+    @sync_to_async
+    def _get_conversation(self, pk, user_id):
+        return Conversation.objects.filter(pk=pk, user_id=user_id).first()
+
+    @sync_to_async
+    def _get_interaction(self, interaction_id, conversation, user_id):
+        return PendingInteraction.objects.filter(
+            pk=interaction_id, conversation=conversation, user_id=user_id,
+        ).first()
+
+    @sync_to_async
+    def _replay(self, key, interaction):
+        """The stored answer for a key already used, or ``None``.
+
+        Matched on the key alone, not on the key and the card: a client that
+        reuses a key across two different cards has a bug, and the safe reading
+        of an ambiguous replay is "do not write again".
+        """
+        previous = PendingInteraction.objects.filter(idempotency_key=key).first()
+        if previous is None:
+            return None
+        return {
+            'interaction_id': str(previous.id),
+            'status': previous.status,
+            'replayed': True,
+            'result': previous.result,
+        }
+
+    @sync_to_async
+    def _settle(self, interaction, outcome, key):
+        if key:
+            interaction.idempotency_key = key
+            interaction.save(update_fields=['idempotency_key'])
+        interaction.settle(
+            outcome.status,
+            option=outcome.option_id,
+            result=outcome.result.to_log() if outcome.result else None,
+        )
+
+    async def _events(self, runtime, conversation, outcome):
+        try:
+            async for event in runtime.stream_outcome(outcome):
+                yield _sse(event['event'], event['data'])
+        except Exception:
+            logger.exception(
+                "Failed to report a confirmed outcome in %s", conversation.id
+            )
+            # The action itself already succeeded or failed on its own terms and
+            # the row already says which. This frame is about the reply, so it
+            # carries the Python-written sentence rather than a bare error --
+            # the user needs to know what happened to their leave, not that a
+            # stream broke.
+            yield _sse('error', {
+                'message': outcome.message,
+                'retryable': False,
+            })
 
 
 def _sse(event, data):

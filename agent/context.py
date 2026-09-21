@@ -48,8 +48,70 @@ def summary_message(conversation):
     )
 
 
+def carried_findings(history, turns=None, limit=None):
+    """What earlier tool calls in this conversation found, for follow-ups.
+
+    A turn's tool results are thrown away when the turn ends: only the
+    assistant's prose is stored as a message, so the next turn sees the
+    sentence "you have 5 days of Medical Leave left" and not the row it came
+    from. Ask "and how many of those are awaiting approval?" and the model has
+    nothing to answer from -- so it guesses a tool, often the wrong one, and a
+    question about your own balance gets answered by the approvals queue.
+
+    So the findings are replayed. They are real HRM data, fetched by a real
+    tool call, for this same person, in this same conversation -- the opposite
+    of the invented answer :mod:`agent.grounding` exists to stop.
+
+    Two bounds, and both matter. Only the last ``turns`` assistant messages
+    contribute, so data goes stale and the model has to look again rather than
+    answering 2026 questions from a figure fetched half an hour ago. And the
+    whole block is capped at ``limit`` characters, newest first, because this
+    rides in every prompt from here on.
+
+    Returns ``None`` when there is nothing to carry, so the caller can tell
+    whether the model was given anything -- which is what
+    :attr:`agent.grounding.TurnLedger.carried` needs to know.
+    """
+    turns = turns or getattr(settings, 'NEXORA_AI_CARRIED_FINDING_TURNS', 3)
+    limit = limit or getattr(settings, 'NEXORA_AI_CARRIED_FINDING_CHARS', 1500)
+
+    recent = [
+        row for row in history
+        if row.role == 'assistant' and isinstance(getattr(row, 'blocks', None), dict)
+    ][-turns:]
+
+    parts, used = [], 0
+    # Newest first: if the cap bites, it should drop the oldest finding rather
+    # than truncating the one the current question is most likely about.
+    for row in reversed(recent):
+        for finding in (row.blocks.get('findings') or []):
+            text = (finding.get('text') or '').strip()
+            if not text:
+                continue
+            piece = f"[{finding.get('tool') or 'tool'}] {text}"
+            if used + len(piece) > limit:
+                break
+            parts.append(piece)
+            used += len(piece)
+
+    if not parts:
+        return None
+
+    return ChatMessage(
+        role='system',
+        content=(
+            "Data already retrieved from Nexora earlier in this conversation, "
+            "newest first. This is real data from real tool calls -- you may "
+            "answer follow-up questions from it, and you should, rather than "
+            "calling a tool again for something already listed here. If the "
+            "user asks for something that is not here, call a tool for it.\n\n"
+            + "\n\n".join(reversed(parts))
+        ),
+    )
+
+
 def build_messages(history, attachments=None, conversation=None,
-                   user=None, profile=None, system=None):
+                   user=None, profile=None, system=None, findings=None):
     """Turn stored rows into the message list a provider takes.
 
     ``history`` is oldest-first and already trimmed by the caller, which is the
@@ -92,6 +154,17 @@ def build_messages(history, attachments=None, conversation=None,
             tool_calls=row.tool_calls or None,
             tool_call_id=row.tool_call_id or None,
         ))
+
+    # Late, but *before* the question rather than after it. Near the end is
+    # where a small model attends, so this should not sit up with the persona
+    # -- but a system turn placed after the final user turn leaves the chat
+    # template with a dangling role, and llama3.2 answers it by emitting the
+    # word "assistant" as the first line of its reply.
+    if findings is not None:
+        cut = len(messages)
+        while cut > 0 and messages[cut - 1].role == 'user':
+            cut -= 1
+        messages.insert(cut, findings)
 
     document_text = attachment_context(attachments or [])
     if document_text:

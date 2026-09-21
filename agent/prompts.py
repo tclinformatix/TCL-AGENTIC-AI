@@ -180,16 +180,90 @@ def no_tools_reason_message(reason):
     ))
 
 
-def tool_result_message(name, result, budget):
+#: Appended to a tool result whose rows the user is also being shown as a
+#: panel. Without it the model restates the table in prose, which is where the
+#: duplication came from -- and, twice as bad, where a wrong number came from:
+#: asked to summarise "5 left of 14 (4 used) (5 awaiting approval)" it wrote
+#: "5 days remaining (4 approved, 1 awaiting approval)", two invented figures
+#: directly above a panel showing the real ones.
+#:
+#: Measured on ``llama3.2:3b``, 6 samples. Without it the reply is waffle five
+#: times out of six ("you have a mix of leave types -- shall I break it down?",
+#: offering to do the thing the panel has already done). With it the reply is
+#: "You have 18 days of leave remaining", identically, every time: short, true,
+#: and about the question rather than about the table.
+PANEL_NOTE = (
+    "\n\n[The user can already see these rows in a panel below your reply. Do "
+    "not repeat them and do not list the individual items. Answer their "
+    "question in ONE short sentence.]"
+)
+
+
+def tool_result_message(name, result, budget, panelled=False):
     """One tool's outcome, as a turn in the conversation.
 
     Sent with ``role='tool'`` where the backend understands it. The text is
     already compacted by the tool itself and bounded again here, because a tool
     that returns a lot of rows would otherwise blow a small model's context
     with data it cannot use.
+
+    ``panelled`` says the same rows are being rendered for the user as data, so
+    the model's job is to introduce them rather than to reproduce them.
     """
-    return ChatMessage(
-        role='tool',
-        name=name,
-        content=result.for_model(limit=budget.tool_result_chars),
-    )
+    content = result.for_model(limit=budget.tool_result_chars)
+    if panelled:
+        content += PANEL_NOTE
+    return ChatMessage(role='tool', name=name, content=content)
+
+
+def outcome_message(outcome, follow_on=None):
+    """What just happened, for the model to put into a sentence.
+
+    The strictest block in this module, because it is the only one produced
+    *after* a real change to someone's records. Everywhere else the risk is the
+    model claiming something that did not happen; here the risk is the opposite
+    as well -- an action that did happen being described as pending, or as
+    having failed, which sends the user to do it a second time.
+
+    So the block states the outcome flatly and forbids embroidery. It does not
+    ask the model to decide anything. There is nothing left to decide: the write
+    either worked or it did not, and Python already knows which.
+    """
+    happened = bool(outcome.result and outcome.result.performed_write)
+
+    if follow_on is not None:
+        # Neither done nor failed: one step of a longer flow. The model is told
+        # in the plainest words available that nothing has happened, because
+        # this is the moment it is most likely to decide the job is finished --
+        # the user has just clicked something, which in every other context
+        # means the thing is done.
+        facts = '\n'.join(
+            f"- {fact.get('label')}: {fact.get('value')}"
+            for fact in (follow_on.get('facts') or [])
+        )
+        return ChatMessage(role='system', content=(
+            "NOTHING has been submitted or changed. The user answered one "
+            "question and is now being shown the next one, above your reply. "
+            "In one short sentence, tell them what it shows and ask them to "
+            "confirm. Do not say anything is done, applied, submitted or "
+            "approved.\n\n"
+            f"What they are being asked:\n{follow_on.get('title')}\n{facts}"
+        ))
+
+    if happened:
+        instruction = (
+            "This action HAS been completed. It really happened, just now, "
+            "because the user confirmed it. Tell them it is done, in one or two "
+            "short sentences, using the facts below. Do not add details that are "
+            "not in them, and do not offer to do it again."
+        )
+    else:
+        instruction = (
+            "This action did NOT happen. Nothing was changed. Tell the user "
+            "plainly what went wrong, using the wording below, in one or two "
+            "short sentences. Never describe what the result would have been."
+        )
+
+    return ChatMessage(role='system', content=(
+        f'{instruction}\n\nWhat happened:\n{outcome.message}'
+    ))

@@ -18,7 +18,7 @@ from django.test import TestCase, override_settings
 from agent.loop import AgentLoop
 from agent.providers.base import LLMProvider, StreamChunk, Usage
 from agent.tools.registry import Scope, ToolSpec
-from agent.tools.results import ok
+from agent.tools.results import ok, unavailable
 from authentication.access_client import AccessSnapshot, AccessUnavailable
 from authentication.models import NexoraUser
 from conversations.models import Conversation, Message
@@ -65,7 +65,11 @@ def a_user():
 def a_snapshot(permissions=None, locations=()):
     return AccessSnapshot(
         username='farhan',
-        permissions=permissions if permissions is not None else {'employee-leave': ['view']},
+        # HRM's v2 feature for leave self-service, which every employee holds
+        # by default. The catalogue moved onto it when the tools moved onto
+        # HRM's v2 endpoints -- the legacy 'employee-leave' guards the older
+        # paths, one of which deletes a leave request instead of cancelling it.
+        permissions=permissions if permissions is not None else {'my-leave-requests': ['view']},
         locations=locations,
         companies=({'id': 4, 'name': 'Tanvir Constructions Ltd'},),
     )
@@ -113,7 +117,12 @@ class LyingIsStoppedTests(LoopTestCase):
         text, _, result = await self.run_turn(provider)
 
         self.assertNotIn('has been updated', text)
-        self.assertIn('not able to', text)
+        # The fabricated sentence is gone and a correction stands in its place.
+        # Asserting on the correction's substance rather than on the old
+        # "I am not able to" wording, which was retired when the assistant
+        # gained the ability to write with a confirmation.
+        self.assertIn('have not done this', text)
+        self.assertIn('nothing has been created or changed', text)
         self.assertIsNotNone(result.suppressed)
 
     async def test_the_correction_says_what_the_assistant_can_do(self):
@@ -140,7 +149,7 @@ class LyingIsStoppedTests(LoopTestCase):
         tool = ToolSpec(
             name='leave_balance', description='d', summary='Show your leave balance',
             parameters={'type': 'object', 'properties': {}, 'required': []},
-            handler=handler, requires=(('employee-leave', 'view'),),
+            handler=handler, requires=(('my-leave-requests', 'view'),),
         )
         provider = ScriptedProvider([{
             'text': "I've already applied that leave for you. ",
@@ -162,7 +171,7 @@ class HonestWorkTests(LoopTestCase):
             name='leave_balance', description='Get leave balance',
             summary='Show your leave balance by type',
             parameters={'type': 'object', 'properties': {}, 'required': []},
-            handler=handler, requires=(('employee-leave', 'view'),),
+            handler=handler, requires=(('my-leave-requests', 'view'),),
             triggers=('leave', 'balance'),
         )
 
@@ -254,7 +263,7 @@ class PromptTests(LoopTestCase):
             name='leave_balance', description='d',
             summary='Show your leave balance by type',
             parameters={'type': 'object', 'properties': {}, 'required': []},
-            handler=lambda a, c: ok('x'), requires=(('employee-leave', 'view'),),
+            handler=lambda a, c: ok('x'), requires=(('my-leave-requests', 'view'),),
         )
         provider = ScriptedProvider([{'text': 'Hello.'}])
 
@@ -308,3 +317,88 @@ class AccessOutageTests(LoopTestCase):
         provider = ScriptedProvider([{'text': 'Sorry.'}])
         await self.run_turn(provider, error='HRM is unreachable')
         self.assertIsNone(provider.calls[0]['tools'])
+
+
+class FindingsReachTheUserTests(LoopTestCase):
+    """The tool's answer, shown as data rather than relayed through the model.
+
+    The handlers total and format their answers in Python so that no part of an
+    answer depends on a model doing arithmetic or copying a table. What was
+    missing was the last hop: the result still reached the user only as the
+    model's retelling of it, and a small model retells a four-row balance
+    faithfully about half the time. The rest of the time it is true but partial
+    -- "18 days remaining" -- or true but empty -- "you have a mix of leave
+    types". Measured against the configured ``llama3.2:3b``, neither a
+    reformatted table nor an explicit instruction to relay it verbatim moved
+    that; the instruction made it worse.
+
+    So the formatted text is emitted as its own block and rendered from the
+    data, beside whatever the model chose to say. These tests pin that contract,
+    because the browser reads it.
+    """
+
+    def _tool(self, handler, name='leave_balance'):
+        return ToolSpec(
+            name=name, description='Get leave balance',
+            summary='Show your leave balance by type',
+            parameters={'type': 'object', 'properties': {}, 'required': []},
+            handler=handler, requires=(('my-leave-requests', 'view'),),
+            triggers=('leave', 'balance'),
+        )
+
+    BALANCE = ('Leave balance for 2026 — 18 days remaining in total:\n'
+               '- Casual Leave: 5 left of 10 (5 used)\n'
+               '- Medical Leave: 5 left of 14 (6 used) (3 awaiting approval)')
+
+    async def _turn(self, said):
+        tool = self._tool(lambda a, c: ok(self.BALANCE))
+        provider = ScriptedProvider([
+            {'tool_calls': [{'id': '1', 'name': 'leave_balance', 'arguments': {}}]},
+            {'text': said},
+        ], model='qwen2.5:14b')
+        with mock.patch('agent.tools.registry._REGISTRY', {'leave_balance': tool}):
+            return await self.run_turn(provider)
+
+    async def test_the_findings_are_emitted_and_stored(self):
+        _text, events, result = await self._turn('Here is your leave balance.')
+
+        emitted = [e for e in events if e['event'] == 'findings']
+        self.assertEqual(len(emitted), 1)
+        self.assertEqual(emitted[0]['data']['items'][0]['tool'], 'leave_balance')
+        self.assertIn('Medical Leave', emitted[0]['data']['items'][0]['text'])
+
+        # And on the stored message, so a reopened thread still shows it.
+        self.assertIn('Medical Leave', result.blocks['findings'][0]['text'])
+
+    async def test_a_vague_reply_no_longer_loses_the_answer(self):
+        """The failure this exists for: the model says almost nothing, and the
+        user still gets the balance."""
+        _text, _events, result = await self._turn(
+            'It looks like you have a mix of leave types.'
+        )
+
+        panel = result.blocks['findings'][0]['text']
+        self.assertIn('Casual Leave: 5 left of 10', panel)
+        self.assertIn('3 awaiting approval', panel)
+
+    async def test_a_turn_with_no_tool_call_carries_no_findings(self):
+        provider = ScriptedProvider([{'text': 'Hello.'}])
+        _text, events, result = await self.run_turn(provider)
+
+        self.assertEqual([e for e in events if e['event'] == 'findings'], [])
+        self.assertNotIn('findings', result.blocks)
+
+    async def test_a_failed_lookup_is_not_shown_as_a_finding(self):
+        """Only evidence. A refusal or an outage is something for the model to
+        explain in words, not a panel presented as an answer."""
+        tool = self._tool(lambda a, c: unavailable('HRM is not reachable.'))
+        provider = ScriptedProvider([
+            {'tool_calls': [{'id': '1', 'name': 'leave_balance', 'arguments': {}}]},
+            {'text': 'I could not reach HRM just now.'},
+        ], model='qwen2.5:14b')
+
+        with mock.patch('agent.tools.registry._REGISTRY', {'leave_balance': tool}):
+            _text, events, result = await self.run_turn(provider)
+
+        self.assertEqual([e for e in events if e['event'] == 'findings'], [])
+        self.assertNotIn('findings', result.blocks)

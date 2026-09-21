@@ -7,7 +7,32 @@ with use.
 """
 from rest_framework import serializers
 
-from .models import Attachment, Conversation, Message
+from .models import Attachment, Conversation, Message, PendingInteraction
+
+
+class InteractionSerializer(serializers.ModelSerializer):
+    """A card, as the browser needs it.
+
+    ``payload`` is the half that was always meant to be seen. ``tool_name`` and
+    ``arguments`` are the half that must not be, and their absence from
+    ``fields`` is the mechanism -- so it is asserted in the tests rather than
+    left to whoever next adds a field here.
+
+    ``status`` comes from the row rather than from anything stored on the
+    message, so reopening a thread shows a card that has been answered as
+    answered. A stale "waiting for you" on something already done is how a user
+    ends up clicking approve twice.
+    """
+
+    is_open = serializers.BooleanField(read_only=True)
+
+    class Meta:
+        model = PendingInteraction
+        fields = [
+            'id', 'kind', 'payload', 'status', 'chosen_option', 'is_open',
+            'expires_at', 'created_at',
+        ]
+        read_only_fields = fields
 
 
 class AttachmentSerializer(serializers.ModelSerializer):
@@ -24,12 +49,13 @@ class AttachmentSerializer(serializers.ModelSerializer):
 class MessageSerializer(serializers.ModelSerializer):
 
     attachments = AttachmentSerializer(many=True, read_only=True)
+    interactions = InteractionSerializer(many=True, read_only=True)
 
     class Meta:
         model = Message
         fields = [
             'id', 'role', 'content', 'status', 'created_at', 'completed_at',
-            'attachments', 'error',
+            'attachments', 'error', 'blocks', 'interactions',
         ]
         read_only_fields = fields
 
@@ -108,3 +134,28 @@ class CreateMessageSerializer(serializers.Serializer):
                 'Send some text or at least one attachment.'
             )
         return attrs
+
+
+class InteractionResponseSerializer(serializers.Serializer):
+    """What a click sends.
+
+    Three fields, and the shortness of that list is the security property. There
+    is no slot for a tool name, an employee, a date or an amount, so a response
+    cannot name an action -- only pick one of the options it was offered. What
+    runs is decided entirely by the stored row.
+
+    ``values`` is free-form here and validated against the *card* in
+    :func:`agent.interactions.validate_response`, which drops anything the card
+    did not declare. Validating it here as well would mean keeping two
+    descriptions of the same form in step, and the card is the one that was
+    actually shown.
+    """
+
+    option_id = serializers.CharField(max_length=64)
+    values = serializers.DictField(required=False)
+    # Optional, because a client that does not send one still works -- it just
+    # loses the protection against a double-click becoming a double-approval.
+    # Bounded because it is stored in a unique-indexed column.
+    idempotency_key = serializers.CharField(
+        max_length=64, required=False, allow_blank=True,
+    )

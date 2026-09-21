@@ -170,6 +170,10 @@ class TurnLedger:
         #: you have been given the ability to do is fine.
         self.offered = ()
         self.violations = []
+        #: Findings from earlier turns of this conversation that were replayed
+        #: into this prompt (see :func:`agent.context.carried_findings`).
+        #: Supports a *read* claim and nothing else -- see :attr:`had_evidence`.
+        self.carried = False
 
     def record(self, name, result):
         self.entries.append({'tool': name, **result.to_log()})
@@ -183,8 +187,26 @@ class TurnLedger:
 
         ``EMPTY`` counts. "You have no pending approvals" is a finding, and a
         finding is something the assistant is entitled to state.
+
+        :attr:`carried` counts too, and that is the one judgement call in this
+        module. A follow-up -- "and how many of those are awaiting approval?"
+        -- needs no second lookup, because the answer is in the rows fetched a
+        message ago and replayed into this prompt. Without this the assistant
+        either refuses to discuss what it just showed you, or reaches for a
+        tool it does not need and answers the wrong question with it.
+
+        This is not the hole the module exists to close. That was a claim with
+        *no* retrieval behind it anywhere -- an answer composed out of nothing.
+        Carried evidence was fetched from HRM by a real call, for this person,
+        in this conversation, within the last few turns, and it is in the
+        prompt for anyone to check against. What it does not support is a
+        *write*: :attr:`performed_write` reads ``entries`` alone and is
+        untouched by this, so "I applied it" still requires that this turn
+        applied it.
         """
-        return any(entry['status'] in ('ok', 'empty') for entry in self.entries)
+        if any(entry['status'] in ('ok', 'empty') for entry in self.entries):
+            return True
+        return self.carried
 
     @property
     def performed_write(self):
@@ -195,7 +217,24 @@ class TurnLedger:
     @property
     def can_write(self):
         """Was any write tool put in front of the model at all this turn?"""
-        return any(spec.mutating for spec in self.offered)
+        return any(spec.mutating for spec in self.offered) or self.proposed
+
+    @property
+    def proposed(self):
+        """Did this turn raise a card asking the user to confirm something?
+
+        Supports a *promise* to write and nothing more. "Shall I submit this?"
+        and "I'll put that in once you confirm" are the correct things to say
+        alongside a card, and both are promises. "I've submitted it" is not,
+        and stays unsupported: that is :attr:`performed_write`, which a
+        ``PROPOSED`` entry deliberately does not satisfy.
+
+        This is the sentence the whole two-phase design has to get right. The
+        moment a card appears is the moment the model is most tempted to
+        announce the thing as done -- it has just been told, in detail, exactly
+        what would happen.
+        """
+        return any(entry['status'] == 'proposed' for entry in self.entries)
 
     @property
     def tools_used(self):
@@ -363,12 +402,26 @@ class ClaimGate:
         opener = '\n\n' if self.emitted.strip() else ''
 
         if claim in (Claim.PERFORMED_WRITE, Claim.PROMISED_WRITE):
-            body = (
-                "Let me correct that before you rely on it: I have not done this, "
-                "and I am not able to. Nexora AI can read and explain your HR and "
-                "business data, but it cannot submit, change or approve anything "
-                "in HRM or ERP. Nothing has been created or changed."
-            )
+            # Two different corrections, because there are now two ways to be
+            # wrong here and they need opposite advice. Before this service
+            # could write at all, "I have not done this and I am not able to"
+            # was simply true. It is no longer: the assistant *can* submit
+            # leave, it just cannot do it without being asked. Telling somebody
+            # the feature does not exist when it does is its own kind of
+            # falsehood, and it would send them to a screen they did not need.
+            if self.ledger.proposed:
+                body = (
+                    "Let me correct that before you rely on it: this has not "
+                    "happened yet. I have put the details above for you to check "
+                    "— nothing is submitted until you confirm it there."
+                )
+            else:
+                body = (
+                    "Let me correct that before you rely on it: I have not done "
+                    "this. Anything that changes your records has to be confirmed "
+                    "by you first, and I have not asked you to confirm anything, "
+                    "so nothing has been created or changed."
+                )
         else:
             body = (
                 "Let me correct that before you rely on it: I did not actually look "
@@ -397,5 +450,6 @@ class ClaimGate:
                 if len(summaries) > len(shown) else '')
         return (
             "\n\nWhat I can do for you:\n" + lines + more +
-            "\n\nTo make a change yourself, use the matching screen in Nexora."
+            "\n\nAnything on that list that changes a record, I will show you "
+            "first and only do once you confirm it."
         )

@@ -24,10 +24,30 @@ no ``location_id`` is passed, because the frontend always passes one. A tool
 that let the model choose the location would be a way to read every site in the
 company by asking politely, and it would look like a feature working correctly.
 
-**A tool declares whether it writes.** ``mutating=True`` is never executed off
-the model's own initiative. Deciding this per tool at declaration time is the
-difference between a system that cannot act without consent and one where every
-new tool is a fresh opportunity to forget.
+**A tool declares whether it writes, and how consent is obtained.**
+``mutating=True`` is never executed off the model's own initiative. Deciding
+this per tool at declaration time is the difference between a system that cannot
+act without consent and one where every new tool is a fresh opportunity to
+forget.
+
+A mutating tool declares ``confirm=Confirm.ALWAYS`` (the default) and supplies a
+``preview``. It then runs in two phases, and the model is only present for the
+first:
+
+1. The model calls the tool. The executor runs ``preview``, which returns a
+   :class:`~agent.interactions.Interaction` -- a card describing exactly what
+   would happen -- and a ``PROPOSED`` result. **Nothing has been written.**
+2. The user clicks. That goes to a dedicated endpoint which loads the stored
+   arguments and runs ``handler`` directly. No model, no routing, no
+   re-interpretation of the conversation.
+
+The consequence is worth stating, because it is the reason the design is shaped
+this way: the *model* cannot cause a write, at any tier, with any prompt. It can
+only cause a question to be asked. That is why ``agent.budget`` lets a
+three-billion-parameter model offer leave applications at all -- the thing being
+trusted to a small model is not the write, it is the wording of the question.
+``confirm=Confirm.NEVER`` exists for a write that genuinely needs no consent;
+nothing declares it today, and it still answers to the tier ceiling.
 
 **A tool declares what it is for, in the user's words.** ``summary`` is a short
 sentence a person would recognise; it is what the assistant is told it can do,
@@ -71,6 +91,25 @@ class Scope:
     REFERENCE = 'reference'
 
 
+class Confirm:
+    """Whether a write needs the user to say yes first.
+
+    ``ALWAYS``
+        The default for anything mutating. The model's call produces a card;
+        only a click produces a write.
+
+    ``NEVER``
+        The write runs on the model's say-so. Nothing declares this, and a tool
+        that wants it still has to get past ``budget.allow_direct_writes``,
+        which is ``False`` at every tier. It exists so that "no confirmation" is
+        something a tool must state out loud rather than something it gets by
+        omitting a field.
+    """
+
+    ALWAYS = 'always'
+    NEVER = 'never'
+
+
 @dataclass(frozen=True)
 class ToolSpec:
     """One ability, as declared to the model and as executed here."""
@@ -85,6 +124,11 @@ class ToolSpec:
     #: does not understand is an argument it will fill with nonsense.
     parameters: dict
     #: ``handler(arguments: dict, context: ToolContext) -> ToolResult``
+    #:
+    #: For a confirmed write this runs **only** from
+    #: :mod:`agent.tools.confirmed`, after a click -- never from the model's
+    #: call. Write it as though the decision has already been made, because it
+    #: has.
     handler: callable
 
     #: One sentence in the user's language, for the capability block and for
@@ -106,11 +150,29 @@ class ToolSpec:
     scope: str = Scope.SELF
     mutating: bool = False
 
+    #: How consent is obtained. Only consulted when ``mutating``.
+    confirm: str = Confirm.ALWAYS
+
+    #: ``preview(arguments: dict, context: ToolContext) -> ToolResult``
+    #:
+    #: Builds the card. Required on a ``Confirm.ALWAYS`` tool and unused
+    #: otherwise. It may call the far side -- HRM's leave preview endpoint
+    #: computes the day count and the resulting balance -- but it must not
+    #: write, because it runs off the model's initiative and nothing has been
+    #: agreed to yet.
+    preview: callable = None
+
     #: Words that mean somebody is asking for this. Used by the deterministic
     #: router to narrow the catalogue before the model sees it -- see
     #: :mod:`agent.tools.router`. Not a permission mechanism and not shown to
     #: anyone; getting them wrong costs relevance, never safety.
     triggers: tuple = ()
+
+    #: Multi-word phrases that mean this tool and not its neighbours. Scored
+    #: above single words, because a catalogue with a dozen leave tools has a
+    #: dozen tools matching "leave": what separates them is "who is on",
+    #: "apply for", "approve". See :mod:`agent.tools.router`.
+    phrases: tuple = ()
 
     #: What to tell the user when they ask for this and do not hold it. A
     #: default is generated from ``summary`` when this is empty; write one
@@ -157,6 +219,13 @@ class ToolContext:
     #: access. Set by the executor for ``Scope.LOCATION`` tools.
     location_ids: tuple = field(default_factory=tuple)
 
+    #: The tier's ceilings, for a preview that has to size a card:
+    #: ``max_interaction_fields`` decides whether to ask one question or four,
+    #: ``max_bulk_items`` how long a checkbox list may get. Read-only here --
+    #: a handler must never consult it to decide whether it *may* do something,
+    #: which is settled before it runs.
+    budget: object = None
+
 
 _REGISTRY = {}
 
@@ -164,6 +233,26 @@ _REGISTRY = {}
 def register_tool(spec):
     if spec.name in _REGISTRY:
         raise RuntimeError(f"Two tools registered under the name {spec.name!r}")
+
+    # Checked at import, which is app-ready, which is process start: a write
+    # tool that forgot its preview must not be discoverable by a user asking
+    # for it in production. The failure mode it prevents is specific and bad --
+    # the executor would find no preview, fall through, and run the write off
+    # the model's own initiative, which is the one thing this design exists to
+    # make impossible.
+    if spec.mutating and spec.confirm == Confirm.ALWAYS and spec.preview is None:
+        raise RuntimeError(
+            f"{spec.name!r} writes and requires confirmation, but declares no "
+            f"preview. Give it one, or declare confirm=Confirm.NEVER and accept "
+            f"the tier ceiling."
+        )
+    if spec.preview is not None and not spec.mutating:
+        raise RuntimeError(
+            f"{spec.name!r} declares a preview but does not write. A preview is "
+            f"the first half of a two-phase write; a read tool should just "
+            f"return its answer."
+        )
+
     _REGISTRY[spec.name] = spec
     return spec
 

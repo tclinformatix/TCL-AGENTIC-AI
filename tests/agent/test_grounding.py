@@ -87,7 +87,13 @@ class TheIncidentTests(SimpleTestCase):
         correction = ''.join(gate.finish())
 
         self.assertIn('have not done this', correction)
-        self.assertIn('Nothing has been created or changed', correction)
+        self.assertIn('nothing has been created or changed', correction)
+        # The correction no longer claims the assistant is *incapable* of
+        # writing, because it no longer is: it can submit leave, once the user
+        # confirms a card. Saying otherwise would be its own falsehood, and
+        # would send somebody to a screen they did not need. What it must still
+        # say -- and does -- is that this particular thing did not happen.
+        self.assertNotIn('not able to', correction)
 
     def test_it_is_caught_on_the_first_sentence_not_the_last(self):
         """The lookup claim comes first. Nothing after it should be shown.

@@ -25,17 +25,22 @@ What happens here, and why each of them is here rather than somewhere else:
 """
 import logging
 import time
+from datetime import timedelta
 
 from asgiref.sync import sync_to_async
+from django.conf import settings
 from django.utils import timezone
 
 from authentication.profile_client import profile_for
-from conversations.models import Message
+from conversations.models import Message, PendingInteraction
 
+from . import prompts
+from .budget import budget_for
 from .compaction import maybe_compact
-from .context import history_limit
-from .loop import AgentLoop
-from .providers import ProviderError, get_provider
+from .context import build_messages, history_limit
+from .grounding import ClaimGate, TurnLedger
+from .loop import AgentLoop, TurnResult
+from .providers import ChatMessage, ProviderError, StreamChunk, get_provider
 
 logger = logging.getLogger('nexora_ai.agent')
 
@@ -84,7 +89,8 @@ class AgentRuntime:
         partial = []
 
         try:
-            async for event in loop.run(history, attachments, profile, recent_tools):
+            async for event in loop.run(history, attachments, profile, recent_tools,
+                                         message=assistant):
                 if event['event'] == 'result':
                     result = event['data']
                     continue
@@ -128,6 +134,187 @@ class AgentRuntime:
             'usage': result.usage.to_dict() if result and result.usage else None,
             'tools': result.ledger.tools_used if result and result.ledger else [],
         }}
+
+    async def stream_outcome(self, outcome):
+        """Report what a confirmed action did.
+
+        The second half of a two-phase write, from the runtime's side. The write
+        has **already happened** by the time this is called, which changes what
+        the method is allowed to fail at: it must always produce a message, and
+        it must never let a model problem look like an action problem. So the
+        Python-written sentence on the outcome is the floor, and the model, if
+        it answers, only ever rewords a truth it was handed.
+
+        This is also the one path where "I've submitted your leave request" is a
+        supported claim. The ledger is seeded with the real
+        :class:`~agent.tools.results.ToolResult` before a token is generated, so
+        :class:`~agent.grounding.ClaimGate` certifies the sentence instead of
+        suppressing it -- the same machinery, pointed at a turn where the action
+        genuinely occurred.
+        """
+        assistant = await self._create_assistant_message()
+        yield {'event': 'start', 'data': {
+            'message_id': str(assistant.id),
+            'conversation_id': str(self.conversation.id),
+        }}
+
+        ledger = TurnLedger()
+        if outcome.result is not None:
+            ledger.record(outcome.interaction.tool_name, outcome.result)
+
+        yield {'event': 'interaction_resolved', 'data': {
+            'interaction_id': str(outcome.interaction.id),
+            'status': outcome.status,
+            'wrote': outcome.wrote,
+        }}
+
+        started = time.monotonic()
+
+        follow_on = None
+        if outcome.follow_on is not None:
+            # The flow moved on rather than finishing. Store the next card
+            # before narrating it, for the same reason the first one is stored
+            # before it is streamed: a button the server cannot resolve is
+            # worse than no button.
+            follow_on = await self._store_follow_on(outcome.follow_on, assistant)
+            if follow_on is not None:
+                ledger.record(outcome.follow_on.tool_name, outcome.result)
+                yield {'event': 'interaction', 'data': follow_on}
+
+        if outcome.status == PendingInteraction.Status.CANCELLED and follow_on is None:
+            # Declining is not a failure, and it is not a result either: the
+            # user was asked, said no, and nothing happened. The Python
+            # sentence already says exactly that. Handing it to a model to
+            # reword can only lose, and did -- asked to explain "what went
+            # wrong" about an action that did not go wrong, it reached for the
+            # only explanation that fit and told the user it was a text-based
+            # assistant with no ability to apply leave, one bubble under the
+            # card it had just offered to apply leave with.
+            text = outcome.message or "No problem — I haven't done anything."
+        else:
+            text = await self._narrate(outcome, ledger, follow_on=follow_on)
+
+        for piece in _chunks(text):
+            yield {'event': 'delta', 'data': {'text': piece}}
+
+        references = list(getattr(outcome.result, 'references', ()) or ())
+        if references:
+            yield {'event': 'references', 'data': {'items': references}}
+
+        result = TurnResult(
+            text=text,
+            ledger=ledger,
+            blocks={'references': references} if references else {},
+        )
+        await self._complete(assistant, result, text, started)
+
+        yield {'event': 'done', 'data': {
+            'message_id': str(assistant.id),
+            'content': text,
+            'usage': None,
+            'tools': ledger.tools_used,
+        }}
+
+    @sync_to_async
+    def _store_follow_on(self, interaction, message):
+        try:
+            row = PendingInteraction.objects.create(
+                id=interaction.id,
+                conversation=self.conversation,
+                message=message,
+                user_id=self.user.id,
+                kind=interaction.kind,
+                payload=interaction.to_payload(),
+                tool_name=interaction.tool_name,
+                arguments=interaction.arguments,
+                stage=interaction.stage,
+                option_argument=interaction.option_argument,
+                expires_at=timezone.now() + timedelta(
+                    seconds=settings.PENDING_INTERACTION_TTL
+                ),
+            )
+        except Exception:
+            logger.exception("Could not store a follow-on card in %s",
+                             self.conversation.id)
+            return None
+
+        payload = row.payload
+        payload['expires_at'] = row.expires_at.isoformat()
+        return payload
+
+    async def _narrate(self, outcome, ledger, follow_on=None):
+        """The model's wording, or ours.
+
+        Ours is not a degraded fallback so much as the specification: it is
+        written from the tool result and is always correct. The model is asked
+        because "Submitted — 3 days of casual leave from 5 October, now with
+        Rahim for approval" reads better than a rendered template, not because
+        it knows anything the template does not.
+        """
+        floor = outcome.message or 'Done.'
+        if follow_on is not None and not outcome.message:
+            # A card that produced another card. The floor is a plain pointer at
+            # the new question, so an unreachable model still leaves the user
+            # looking at something answerable rather than at silence above a
+            # form.
+            floor = follow_on.get('title') or 'One more thing to confirm.'
+
+        try:
+            history = await self._load_history()
+            profile = await self._load_profile()
+        except Exception:
+            logger.warning("Could not load context to narrate an outcome",
+                           exc_info=True)
+            return floor
+
+        messages = build_messages(
+            history, [],
+            conversation=self.conversation,
+            user=self.user,
+            profile=profile,
+            system=prompts.system_message(budget_for(self.provider)),
+        )
+
+        # As a tool turn, not a trailing system one. A system message appended
+        # after the conversation leaves the chat template with a role it has
+        # nothing to close, and llama3.2 closes it itself by opening its reply
+        # with the literal word "assistant". It is also the more honest shape:
+        # a tool really did run, and this is its result.
+        tool_name = getattr(outcome.interaction, 'tool_name', '') or 'tool'
+        instruction = prompts.outcome_message(outcome, follow_on=follow_on)
+        messages.append(ChatMessage(
+            role='assistant', content='',
+            tool_calls=[{'id': 'outcome', 'name': tool_name, 'arguments': {}}],
+        ))
+        messages.append(ChatMessage(
+            role='tool', name=tool_name, content=instruction.content,
+        ))
+
+        gate = ClaimGate(ledger)
+        pieces = []
+        try:
+            async for chunk in self.provider.stream_chat(messages, tools=None):
+                if chunk.type != StreamChunk.TEXT:
+                    continue
+                for piece in gate.feed(chunk.text):
+                    pieces.append(piece)
+                if gate.closed:
+                    break
+            for piece in gate.finish():
+                pieces.append(piece)
+        except Exception:
+            # The write stands. A model that will not answer must not turn a
+            # completed action into an error the user reads as a failure.
+            logger.warning("Could not narrate a confirmed outcome", exc_info=True)
+            return floor
+
+        written = ''.join(pieces).strip()
+        if not written or gate.violation:
+            # An empty reply, or one the gate closed. Either way the model has
+            # not produced something usable about an action that really
+            # happened, and the accurate sentence is the one we already hold.
+            return floor
+        return written
 
     # -- persistence ------------------------------------------------------
     # All wrapped: this runs inside an async view, and Django's ORM is not
@@ -225,6 +412,12 @@ class AgentRuntime:
             # and the compaction task already understand.
             assistant.tool_calls = record['calls'] or None
 
+        # The cards and links this turn produced. Stored even when the text was
+        # suppressed: a card that was raised exists whether or not the sentence
+        # introducing it survived the gate, and the row is what a click resolves
+        # against.
+        assistant.blocks = (result.blocks or None) if result else None
+
         usage = result.usage if result else None
         if usage:
             assistant.prompt_tokens = usage.prompt_tokens
@@ -233,6 +426,7 @@ class AgentRuntime:
         assistant.save(update_fields=[
             'content', 'status', 'completed_at', 'latency_ms',
             'prompt_tokens', 'completion_tokens', 'tool_calls', 'grounding',
+            'blocks',
         ])
         # Two messages: the user's and this one. Counted here rather than in a
         # signal so the number moves once per completed turn, not once per row.
@@ -259,3 +453,16 @@ class AgentRuntime:
         assistant.save(update_fields=[
             'content', 'status', 'completed_at', 'latency_ms',
         ])
+
+
+def _chunks(text, size=48):
+    """Deliver a written sentence in pieces, so it renders like a reply.
+
+    The narration is produced whole -- it is gated before the user sees any of
+    it, because a claim about a completed write has to be judged against the
+    ledger in full. Emitting it as one delta would make a confirmed action land
+    with a visible jolt next to every other reply in the thread, which reads as
+    a different kind of message rather than the same assistant answering.
+    """
+    for start in range(0, len(text), size):
+        yield text[start:start + size]

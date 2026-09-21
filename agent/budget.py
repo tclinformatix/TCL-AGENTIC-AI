@@ -16,7 +16,7 @@ the budget rather than guessing.
 
 ``MINIMAL``
     A small local model (≤ ~4B). Few tools in front of it at once, one tool
-    round per turn, no tool may write. Everything that can be computed in
+    round per turn, one question at a time. Everything that can be computed in
     Python is computed in Python and handed over pre-chewed, because the
     cheapest token is the one not generated.
 
@@ -29,13 +29,24 @@ the budget rather than guessing.
     A frontier hosted model. The full catalogue, the full step budget,
     multi-step analysis.
 
-Two things about this that are easy to get wrong:
+Three things about this that are easy to get wrong:
 
 **The tier is a ceiling, not a promise.** Raising it does not make a model
 honest. Every tier keeps the same deterministic grounding checks in
 :mod:`agent.grounding`; the checks cost no tokens, so there is never a reason
 to relax them for a better model, and the day someone points this at an
 untested backend they are still covered.
+
+**Writing is not on this table, and that is the most important thing about it.**
+It used to be: one ``allow_mutating`` flag, false on ``MINIMAL``, which meant a
+3B model could not offer to apply for leave. That tied the wrong two things
+together. A confirmed write is executed by
+:mod:`agent.tools.confirmed` from a click, with no model anywhere in the path,
+so model size has nothing to say about whether it is safe -- it only says how
+well the *question* will be worded, and a badly worded question is declined, not
+obeyed. What the table now scales is ``max_interaction_fields``: how much a card
+may ask at once. ``allow_direct_writes`` -- a write with no confirmation at all
+-- stays false at every tier including the best one.
 
 **Unknown models get ``MINIMAL``.** A model nobody has classified is a model
 nobody has tested, and the failure mode of guessing high is an assistant that
@@ -72,11 +83,15 @@ class Budget:
 
     __slots__ = (
         'tier', 'max_tools', 'max_steps', 'tool_result_chars',
-        'verbose_tool_descriptions', 'parallel_tool_calls', 'allow_mutating',
+        'verbose_tool_descriptions', 'parallel_tool_calls',
+        'allow_direct_writes', 'allow_proposals', 'max_interaction_fields',
+        'max_bulk_items',
     )
 
     def __init__(self, tier, *, max_tools, max_steps, tool_result_chars,
-                 verbose_tool_descriptions, parallel_tool_calls, allow_mutating):
+                 verbose_tool_descriptions, parallel_tool_calls,
+                 allow_direct_writes=False, allow_proposals=True,
+                 max_interaction_fields=1, max_bulk_items=5):
         self.tier = tier
         #: How many tool definitions may be put in front of the model at once.
         #: The single most effective lever on a small model's accuracy: given
@@ -92,10 +107,38 @@ class Budget:
         self.verbose_tool_descriptions = verbose_tool_descriptions
         #: Whether more than one tool call in a single round is honoured.
         self.parallel_tool_calls = parallel_tool_calls
-        #: Whether a tool that writes may be executed at all. A ceiling on top
-        #: of the per-tool ``mutating`` flag and the user's own permission --
-        #: all three must agree before anything is written.
-        self.allow_mutating = allow_mutating
+        #: Whether a write may run straight off the model's call, with no
+        #: confirmation. ``False`` at every tier, and the field exists so that
+        #: staying false is a decision the table records rather than an absence
+        #: nobody notices. A ceiling on top of the per-tool ``mutating`` flag
+        #: and the user's own permission.
+        self.allow_direct_writes = allow_direct_writes
+        #: Whether a write tool that asks first may be offered at all. ``True``
+        #: everywhere, and that is the point: what a small model is trusted with
+        #: here is the *wording of a question*, not the write. The write happens
+        #: on a click, down a path with no model in it. Tying leave applications
+        #: to model size would have been tying them to the wrong thing.
+        self.allow_proposals = allow_proposals
+        #: How many fields a single card may ask for. The lever that makes a
+        #: bigger model feel better without changing a single tool: at 1 the
+        #: assistant asks one question at a time, at 8 it fills a form from one
+        #: sentence and asks once. Same handlers, same safety, shorter
+        #: conversation.
+        self.max_interaction_fields = max_interaction_fields
+        #: Largest bulk selection a card may offer. A cap on the blast radius of
+        #: one click, not on the model.
+        self.max_bulk_items = max_bulk_items
+
+    @property
+    def allow_mutating(self):
+        """Whether any write tool at all may be offered.
+
+        Kept as a property because the question "may this deployment write"
+        outlived the single flag it used to be: a write now happens either
+        directly or after a confirmation, and code that only wants to know
+        whether writing is possible at all should not have to name both.
+        """
+        return self.allow_proposals or self.allow_direct_writes
 
     @property
     def supports_tools(self):
@@ -108,7 +151,10 @@ class Budget:
             'max_steps': self.max_steps,
             'tool_result_chars': self.tool_result_chars,
             'parallel_tool_calls': self.parallel_tool_calls,
-            'allow_mutating': self.allow_mutating,
+            'allow_direct_writes': self.allow_direct_writes,
+            'allow_proposals': self.allow_proposals,
+            'max_interaction_fields': self.max_interaction_fields,
+            'max_bulk_items': self.max_bulk_items,
         }
 
 
@@ -120,7 +166,15 @@ BUDGETS = {
         tool_result_chars=1200,
         verbose_tool_descriptions=False,
         parallel_tool_calls=False,
-        allow_mutating=False,
+        allow_direct_writes=False,
+        # A 3B model may offer to apply for leave. It may not apply for leave.
+        # The distinction is enforced in agent/tools/executor.py, not here, and
+        # it is what lets this row say True without weakening anything.
+        allow_proposals=True,
+        # One question at a time. A small model asked to fill four fields from
+        # one sentence fills two and invents two.
+        max_interaction_fields=1,
+        max_bulk_items=5,
     ),
     Tier.STANDARD: Budget(
         Tier.STANDARD,
@@ -129,7 +183,10 @@ BUDGETS = {
         tool_result_chars=3000,
         verbose_tool_descriptions=True,
         parallel_tool_calls=True,
-        allow_mutating=True,
+        allow_direct_writes=False,
+        allow_proposals=True,
+        max_interaction_fields=3,
+        max_bulk_items=20,
     ),
     Tier.ADVANCED: Budget(
         Tier.ADVANCED,
@@ -138,7 +195,14 @@ BUDGETS = {
         tool_result_chars=8000,
         verbose_tool_descriptions=True,
         parallel_tool_calls=True,
-        allow_mutating=True,
+        # Still false. A frontier model is better at knowing *what* to do, which
+        # is not the same as being entitled to do it without asking -- and the
+        # person whose leave it is has not got better at reading minds. The
+        # confirmation is for them, not for the model.
+        allow_direct_writes=False,
+        allow_proposals=True,
+        max_interaction_fields=8,
+        max_bulk_items=50,
     ),
 }
 

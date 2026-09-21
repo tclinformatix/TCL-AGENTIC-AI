@@ -23,13 +23,15 @@ from django.test import SimpleTestCase
 
 from agent.budget import BUDGETS, Tier
 from agent.capabilities import resolve
+from agent.interactions import Interaction, Kind, Option
 from agent.tools.executor import execute
-from agent.tools.registry import Scope, ToolContext, ToolSpec
-from agent.tools.results import Status, ok
+from agent.tools.registry import Confirm, Scope, ToolContext, ToolSpec
+from agent.tools.results import Status, ok, proposed
 from authentication.access_client import AccessSnapshot
 
 MINIMAL = BUDGETS[Tier.MINIMAL]
 STANDARD = BUDGETS[Tier.STANDARD]
+ADVANCED = BUDGETS[Tier.ADVANCED]
 
 
 def snapshot(permissions=None, locations=(), companies=(), is_superuser=False,
@@ -45,7 +47,12 @@ def snapshot(permissions=None, locations=(), companies=(), is_superuser=False,
 
 
 def spec(name='thing', requires=(('employee-leave', 'view'),), scope=Scope.SELF,
-         mutating=False, handler=None, mode='all'):
+         mutating=False, handler=None, mode='all', confirm=Confirm.ALWAYS,
+         preview=None):
+    if mutating and confirm == Confirm.ALWAYS and preview is None:
+        preview = lambda arguments, context: proposed(
+            'Ask them to confirm.', a_card(),
+        )
     return ToolSpec(
         name=name,
         description=f'Do {name}',
@@ -56,7 +63,16 @@ def spec(name='thing', requires=(('employee-leave', 'view'),), scope=Scope.SELF,
         requires_mode=mode,
         scope=scope,
         mutating=mutating,
+        confirm=confirm,
+        preview=preview,
     )
+
+
+def a_card(**kwargs):
+    kwargs.setdefault('kind', Kind.CONFIRM)
+    kwargs.setdefault('title', 'Do the thing?')
+    kwargs.setdefault('options', (Option('go', 'Go ahead'),))
+    return Interaction(**kwargs)
 
 
 class PermissionResolutionTests(SimpleTestCase):
@@ -107,31 +123,57 @@ class PermissionResolutionTests(SimpleTestCase):
 
 
 class WriteCeilingTests(SimpleTestCase):
-    """Three things must agree before anything is written."""
+    """What must agree before anything is written.
 
-    def test_a_write_tool_is_denied_on_a_minimal_model(self):
-        tool = spec(mutating=True)
-        caps = resolve(snapshot({'employee-leave': ['view']}), [tool],
-                       allow_mutating=MINIMAL.allow_mutating)
-        self.assertEqual(caps.names, [])
+    This used to be "three things", one of which was the model tier: no write of
+    any kind below STANDARD. That rule has been deliberately replaced, and it is
+    worth recording what was given up and what was not, because the change looks
+    from a distance like a relaxation.
+
+    What was given up: the tier no longer gates a write that asks first. A 3B
+    model may offer to apply for leave.
+
+    What was not: the model still cannot *write*. A confirmed tool's handler is
+    unreachable from here -- the executor runs its preview and returns a card,
+    and only :mod:`agent.tools.confirmed`, driven by a click, ever runs the
+    handler. So the thing the old rule was protecting (a small model narrating
+    itself into a leave request) is protected by a mechanism rather than by a
+    number, and `test_a_confirmed_write_never_reaches_its_handler` is the test
+    that says so.
+    """
+
+    def test_a_confirmed_write_is_offered_even_on_a_minimal_model(self):
+        """The change. A card is safe at any tier, because a card is not a write."""
+        tool = spec(mutating=True, confirm=Confirm.ALWAYS)
+        caps = resolve(snapshot({'employee-leave': ['view']}), [tool], budget=MINIMAL)
+        self.assertEqual(caps.names, ['thing'])
+
+    def test_an_unconfirmed_write_is_denied_at_every_tier(self):
+        """Including ADVANCED. Skipping the question is not a thing a better
+        model earns; the confirmation is for the user, not for the model."""
+        tool = spec(mutating=True, confirm=Confirm.NEVER)
+        for budget in (MINIMAL, STANDARD, ADVANCED):
+            caps = resolve(snapshot({'employee-leave': ['view']}), [tool], budget=budget)
+            self.assertEqual(caps.names, [], f'offered at {budget.tier}')
 
     def test_a_write_tool_is_denied_while_access_is_degraded(self):
         """HRM unreachable means the permission view may be stale.
 
         Reading from a stale view is a small risk. Writing from one is not, so
-        it is refused even at a tier that allows writes.
+        it is refused even at a tier that allows writes -- and even with a
+        confirmation, because a card is only as good as the "you may do this"
+        behind it.
         """
         tool = spec(mutating=True)
         caps = resolve(snapshot({'employee-leave': ['view']}, degraded=True), [tool],
-                       allow_mutating=STANDARD.allow_mutating)
+                       budget=STANDARD)
         self.assertEqual(caps.names, [])
         self.assertIn('unreachable', caps.denied[0][1][0])
 
-    def test_the_executor_refuses_a_write_even_if_it_were_offered(self):
+    def test_the_executor_refuses_an_unconfirmed_write_even_if_it_were_offered(self):
         """The last line, for the case where something above it went wrong."""
-        tool = spec(mutating=True)
-        caps = resolve(snapshot({'employee-leave': ['view']}), [tool],
-                       allow_mutating=True)
+        tool = spec(mutating=True, confirm=Confirm.NEVER)
+        caps = resolve(snapshot({'employee-leave': ['view']}), [tool], budget=None)
         context = ToolContext(user=None, user_token='t', conversation_id='c',
                               access=caps.access)
 
@@ -140,6 +182,54 @@ class WriteCeilingTests(SimpleTestCase):
                              caps, context, MINIMAL)
 
         self.assertEqual(result.status, Status.REFUSED)
+
+    def test_a_confirmed_write_never_reaches_its_handler(self):
+        """The load-bearing one.
+
+        The model calls the tool; the *preview* runs; the handler does not. If
+        this ever passes while ``ran`` is True, the two-phase write has
+        collapsed back into a one-phase write and every tier is writing off the
+        model's own initiative.
+        """
+        ran = []
+        tool = spec(
+            mutating=True,
+            handler=lambda arguments, context: ran.append(True) or ok('written'),
+        )
+        caps = resolve(snapshot({'employee-leave': ['view']}), [tool], budget=MINIMAL)
+        context = ToolContext(user=None, user_token='t', conversation_id='c',
+                              access=caps.access)
+
+        with mock.patch('agent.tools.executor.get_tool', return_value=tool):
+            result = execute({'name': 'thing', 'arguments': {}},
+                             caps, context, MINIMAL)
+
+        self.assertEqual(result.status, Status.PROPOSED)
+        self.assertEqual(ran, [], 'the handler ran without a confirmation')
+        self.assertFalse(result.performed_write)
+        self.assertFalse(result.is_evidence)
+
+    def test_the_card_carries_the_cleaned_arguments_not_the_models(self):
+        """What runs on the click is what was validated when the card was built.
+
+        The model decorates calls with invented arguments constantly, and
+        ``employee_id`` is reserved precisely so it cannot choose whose leave
+        this is. Dropping it at check 3 would be pointless if it were then
+        stored on the card.
+        """
+        tool = spec(mutating=True)
+        caps = resolve(snapshot({'employee-leave': ['view']}), [tool], budget=MINIMAL)
+        context = ToolContext(user=None, user_token='t', conversation_id='c',
+                              access=caps.access)
+
+        with mock.patch('agent.tools.executor.get_tool', return_value=tool):
+            result = execute(
+                {'name': 'thing', 'arguments': {'employee_id': 'somebody-else'}},
+                caps, context, MINIMAL,
+            )
+
+        self.assertEqual(result.interaction.tool_name, 'thing')
+        self.assertNotIn('employee_id', result.interaction.arguments)
 
 
 class LocationScopeTests(SimpleTestCase):
