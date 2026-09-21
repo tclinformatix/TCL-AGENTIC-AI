@@ -1,5 +1,6 @@
 """The provider layer and the compaction that keeps prompts bounded."""
 import asyncio
+from unittest import mock
 
 from django.test import SimpleTestCase, TestCase, override_settings
 
@@ -129,3 +130,126 @@ class OpenAICompatibleParsingTests(SimpleTestCase):
             )
         calls = OpenAICompatibleProvider._finish_tool_calls(pending)
         self.assertEqual([c['name'] for c in calls], ['a', 'b'])
+
+
+class ToolWireShapeTests(SimpleTestCase):
+    """What the tool definitions look like when they leave the process.
+
+    The rest of this file tests what providers do with what comes *back*. This
+    class tests what goes *out*, because that is where the gap was: the
+    registry emits the inner ``{name, description, parameters}`` object and
+    every backend in use wants it nested under an OpenAI-style envelope, so
+    each provider wrapped its own -- until one of them did not.
+
+    What makes that worth a test rather than a careful reading is the failure
+    mode. Ollama does not reject a tool it cannot parse. It accepts it,
+    registers a function whose name is the empty string, and the model calls
+    *that*. No exception, no 4xx, nothing in any log but a turn that used a
+    tool called ``?``. Downstream everything then behaves impeccably -- the
+    executor refuses the unknown tool, the honesty gate stops the model
+    inventing the balance it failed to fetch -- so the user gets a fluent,
+    polite reply suggesting they go and look it up themselves. An assistant
+    that has silently lost every one of its abilities is indistinguishable,
+    from the outside, from one that never had any.
+
+    So this asserts the envelope on the payload each provider actually builds,
+    for every provider that speaks a tool protocol.
+    """
+
+    TOOL = {
+        'name': 'leave_balance',
+        'description': 'How many days of leave you have left.',
+        'parameters': {'type': 'object', 'properties': {}},
+    }
+
+    PROVIDERS = (
+        (OllamaProvider, 'ollama'),
+        (OpenAICompatibleProvider, 'openai_compatible'),
+    )
+
+    def _payload_for(self, provider, tools=None):
+        """The JSON body ``provider`` would send, with the network stubbed.
+
+        Both providers reach the wire through ``client.stream(..., json=...)``,
+        so one harness covers both -- and will cover the next one too, which is
+        the point: a provider that forgets the envelope fails here rather than
+        in production six weeks later.
+        """
+        sent = {}
+
+        class FakeResponse:
+            status_code = 200
+
+            async def aiter_lines(self):
+                # A single ``done`` line, which terminates the read loop
+                # cleanly in both wire formats.
+                yield '{"done": true}'
+
+            async def aread(self):
+                return b''
+
+        class FakeStream:
+            async def __aenter__(self):
+                return FakeResponse()
+
+            async def __aexit__(self, *exc):
+                return False
+
+        class FakeClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            def stream(self, method, url, json=None, **kwargs):
+                sent.update(json or {})
+                return FakeStream()
+
+        async def run():
+            async for _ in provider.stream_chat(
+                [ChatMessage(role='user', content='hi')], tools=tools,
+            ):
+                pass
+
+        module = type(provider).__module__
+        with mock.patch(f'{module}.httpx.AsyncClient', return_value=FakeClient()):
+            asyncio.run(run())
+        return sent
+
+    def test_every_provider_nests_tools_under_a_function_envelope(self):
+        """The bug, pinned. A flat definition reaches Ollama as a nameless
+        function and silently disables tool use for the whole turn."""
+        for factory, name in self.PROVIDERS:
+            with self.subTest(provider=name):
+                payload = self._payload_for(
+                    factory(model='m', base_url='http://x'), tools=[self.TOOL],
+                )
+                self.assertEqual(payload['tools'], [
+                    {'type': 'function', 'function': self.TOOL},
+                ])
+
+    def test_every_tool_sent_carries_a_name(self):
+        """The property the envelope exists to preserve.
+
+        Asserted apart from the shape because this is the half the user meets
+        when it breaks: a tool whose name does not survive the trip is a tool
+        the model calls as ``''``.
+        """
+        for factory, name in self.PROVIDERS:
+            with self.subTest(provider=name):
+                payload = self._payload_for(
+                    factory(model='m', base_url='http://x'), tools=[self.TOOL],
+                )
+                for tool in payload['tools']:
+                    self.assertTrue(tool.get('function', {}).get('name'))
+
+    def test_a_toolless_pass_sends_no_tools_key_at_all(self):
+        """Not an empty list. ``tool_definitions`` returns ``None`` rather than
+        ``[]`` for the same reason: an empty array makes some backends behave
+        as though tool use were enabled but impossible. The loop's final pass
+        relies on this to force an answer."""
+        for factory, name in self.PROVIDERS:
+            with self.subTest(provider=name):
+                payload = self._payload_for(factory(model='m', base_url='http://x'))
+                self.assertNotIn('tools', payload)

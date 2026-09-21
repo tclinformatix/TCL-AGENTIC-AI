@@ -155,3 +155,24 @@ def normalise_messages(messages):
     for message in messages:
         wire.append(message.to_dict() if isinstance(message, ChatMessage) else dict(message))
     return wire
+
+
+def normalise_tools(tools):
+    """Wrap tool definitions in the envelope every backend expects.
+
+    :meth:`agent.tools.registry.ToolSpec.definition` emits the *inner* object --
+    ``{name, description, parameters}`` -- because that is the part a tool
+    genuinely has an opinion about. Both wire protocols in use want it nested
+    under an OpenAI-style ``{'type': 'function', 'function': {...}}`` envelope,
+    Ollama's native ``/api/chat`` included.
+
+    This exists in one place for the same reason :func:`normalise_messages`
+    does, and with more cause. When each provider wrapped its own, one of them
+    stopped: Ollama accepts a malformed tool **without an error**, registers it
+    under an empty name, and the model then calls a function called ``''``.
+    Nothing raises. The turn just quietly loses the ability to do anything, and
+    the reply that comes back is a plausible-sounding suggestion that the user
+    go and look it up themselves -- which is indistinguishable, from the
+    outside, from a model too small to use tools at all.
+    """
+    return [{'type': 'function', 'function': tool} for tool in tools]

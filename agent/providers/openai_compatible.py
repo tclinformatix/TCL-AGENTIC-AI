@@ -14,7 +14,8 @@ import logging
 
 import httpx
 
-from .base import LLMProvider, ProviderError, StreamChunk, Usage, normalise_messages
+from .base import (LLMProvider, ProviderError, StreamChunk, Usage,
+                   normalise_messages, normalise_tools)
 
 logger = logging.getLogger('nexora_ai.agent')
 
@@ -41,9 +42,7 @@ class OpenAICompatibleProvider(LLMProvider):
             'stream_options': {'include_usage': True},
         }
         if tools:
-            payload['tools'] = [
-                {'type': 'function', 'function': tool} for tool in tools
-            ]
+            payload['tools'] = normalise_tools(tools)
 
         timeout = httpx.Timeout(
             self.request_timeout, connect=self.connect_timeout,

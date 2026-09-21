@@ -15,7 +15,8 @@ import logging
 
 import httpx
 
-from .base import LLMProvider, ProviderError, StreamChunk, Usage, normalise_messages
+from .base import (LLMProvider, ProviderError, StreamChunk, Usage,
+                   normalise_messages, normalise_tools)
 
 logger = logging.getLogger('nexora_ai.agent')
 
@@ -35,7 +36,7 @@ class OllamaProvider(LLMProvider):
             },
         }
         if tools:
-            payload['tools'] = tools
+            payload['tools'] = normalise_tools(tools)
 
         # Connect quickly but read patiently: a local model's first token can
         # take a long time on a loaded box, while a slow *connect* means the
