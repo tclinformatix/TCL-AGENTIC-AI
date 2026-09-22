@@ -49,6 +49,17 @@ QUESTIONS = {
 }
 
 
+#: Messages that are not requests for anything in HRM or ERP. A person opens a
+#: conversation with one of these far more often than with a well-formed
+#: question, so this is the common case rather than an edge one.
+SMALL_TALK = (
+    'hello', 'hi', 'hey', 'hey there', 'good morning', 'good afternoon',
+    'thanks', 'thanks!', 'thank you', 'cheers', 'bye', 'goodbye',
+    'who are you?', 'what can you do?', 'how are you?', 'are you there?',
+    'can you help me?', 'help', 'yes', 'no', 'nice',
+)
+
+
 class RoutingTests(SimpleTestCase):
 
     def setUp(self):
@@ -57,10 +68,7 @@ class RoutingTests(SimpleTestCase):
         self.specs = all_specs()
 
     def _first(self, question):
-        chosen = router.select(
-            self.specs, question, MINIMAL,
-            default_names=('leave_balance', 'my_leave_requests'),
-        )
+        chosen = router.select(self.specs, question, MINIMAL)
         return chosen[0].name if chosen else None
 
     def test_every_question_reaches_its_tool_first(self):
@@ -80,21 +88,125 @@ class RoutingTests(SimpleTestCase):
         """
         self.assertGreater(len(self.specs), MINIMAL.max_tools)
 
-    def test_a_question_about_nothing_gets_the_defaults(self):
-        chosen = router.select(
-            self.specs, 'hello there', MINIMAL,
-            default_names=('leave_balance', 'my_leave_requests'),
-        )
-        self.assertEqual(
-            sorted(spec.name for spec in chosen),
-            ['leave_balance', 'my_leave_requests'],
-        )
+    def test_a_message_about_nothing_gets_no_tools_at_all(self):
+        """Not a default set. This is the fix for "hello" being answered with
+        the user's leave balance.
+
+        A small model treats an offered tool as an instruction to use it, so a
+        fallback tool is not a safety net -- it is a guess that gets executed.
+        Everything in SMALL_TALK below is a real message a person sends an
+        assistant, and none of them is a request for anything in HRM."""
+        for message in SMALL_TALK:
+            with self.subTest(message=message):
+                self.assertEqual(
+                    router.select(self.specs, message, MINIMAL), [],
+                    f'{message!r} put a tool in front of the model',
+                )
+
+    def test_no_filler_word_reaches_a_tool_that_writes(self):
+        """The dangerous half of the same bug.
+
+        "ok" was a declared trigger on `approve_leave_request`, and "hi"
+        scored against `bulk_leave_decision` because a bare `in` against the
+        summary is a substring test and "this" contains "hi". Either one put a
+        tool that changes somebody's leave in front of a model that calls what
+        it is offered.
+        """
+        for message in SMALL_TALK + ('ok', 'okay', 'sure', 'right', 'got it'):
+            with self.subTest(message=message):
+                writes = [
+                    spec.name for spec in router.select(self.specs, message, MINIMAL)
+                    if spec.mutating
+                ]
+                self.assertEqual(writes, [], f'{message!r} offered {writes}')
 
     def test_a_follow_up_keeps_the_tool_it_was_about(self):
         """"And last month?" carries none of the words that chose the tool."""
         chosen = router.select(
             self.specs, 'and last month?', MINIMAL,
             recent_names=('my_leave_requests',),
-            default_names=('leave_balance',),
         )
         self.assertIn('my_leave_requests', [spec.name for spec in chosen])
+
+
+class NoToolsPromptTests(SimpleTestCase):
+    """What the model is told on a turn with no tools.
+
+    Now that a message matching nothing gets no tools, this block is what the
+    assistant answers "hello" from -- so its wording stopped being an edge case
+    and became the most-read paragraph in the prompt.
+
+    It has to do two things that pull against each other: stop the model
+    answering a data question from memory, and stop it volunteering that it
+    cannot reach the system. The second matters because it is not true. The
+    tools are absent from *this* message because this message did not ask for
+    anything; a message that does ask gets them. An assistant that answers
+    "what can you do?" with "I'm currently unable to access the system" has
+    told the user something false about itself, and they will not ask again.
+    """
+
+    def _block(self, offered=()):
+        from agent.budget import BUDGETS, Tier
+        from agent.capabilities import resolve
+        from agent.prompts import capability_message
+        from authentication.access_client import AccessSnapshot
+
+        access = AccessSnapshot(
+            username='TCL10095',
+            permissions={'my-leave-requests': ['view', 'create']},
+            companies=({'id': 4, 'name': 'Tanvir Constructions Ltd'},),
+        )
+        budget = BUDGETS[Tier.MINIMAL]
+        capabilities = resolve(access, budget=budget)
+        return capability_message(capabilities, list(offered), budget).content
+
+    def test_it_says_no_tool_is_loaded_for_this_message(self):
+        block = self._block()
+        self.assertIn('THIS message', block)
+
+    def test_it_forbids_claiming_the_assistant_cannot_reach_the_system(self):
+        """The claim that made "what can you do?" answer wrongly.
+
+        Omitting the idea is not enough -- the model reaches it on its own from
+        "you have no tools" -- so the block has to rule it out in words. Every
+        mention of the phrase must therefore be inside the prohibition.
+        """
+        block = self._block().lower()
+        self.assertIn('do not say you are unable to access the system', block)
+
+        before, _, _ = block.partition('do not say you are')
+        self.assertNotIn('unable to access', before)
+        self.assertNotIn('no access', before)
+
+    def test_it_still_forbids_answering_data_questions_from_memory(self):
+        block = self._block().lower()
+        self.assertIn('never answer a question about their data from memory',
+                      block)
+
+    def test_it_still_lists_what_the_user_may_ask_for(self):
+        """The list is the answer to "what can you do?", so it must be present
+        on exactly the turn where no tool is."""
+        self.assertIn('leave', self._block().lower())
+
+    def test_a_user_who_holds_nothing_is_told_so_flatly(self):
+        """The other no-tools case, which must not borrow the wording above.
+
+        "You do have access on a message that asks for something specific" is
+        true for somebody whose tools were merely not routed. For somebody who
+        holds no permissions at all it is false, and it would have the
+        assistant promising a lookup that can never happen.
+        """
+        from agent.budget import BUDGETS, Tier
+        from agent.capabilities import resolve
+        from agent.prompts import capability_message
+        from authentication.access_client import AccessSnapshot
+
+        budget = BUDGETS[Tier.MINIMAL]
+        nothing = resolve(
+            AccessSnapshot(username='TCL10095', permissions={}, companies=()),
+            budget=budget,
+        )
+        block = capability_message(nothing, [], budget).content
+
+        self.assertIn('NO tools', block)
+        self.assertNotIn('you do, on a message that asks', block)

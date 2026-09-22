@@ -566,7 +566,7 @@ register_tool(ToolSpec(
     mutating=True,
     confirm=Confirm.ALWAYS,
     triggers=('approve', 'accept', 'sign', 'authorise', 'authorize', 'leave',
-              'request', 'ok'),
+              'request'),
     phrases=('approve the', 'approve leave', 'approve this', "approve rahim's",
              'sign off', 'accept the'),
     denied_hint=(
@@ -639,7 +639,7 @@ register_tool(ToolSpec(
     scope=Scope.SELF,
     mutating=True,
     confirm=Confirm.ALWAYS,
-    triggers=('bulk', 'all', 'everything', 'batch', 'several', 'multiple',
+    triggers=('bulk', 'everything', 'batch', 'several', 'multiple',
               'approve', 'reject', 'clear', 'queue'),
     phrases=('approve all', 'reject all', 'approve everything', 'clear my queue',
              'all of them', 'these requests', 'approve them'),

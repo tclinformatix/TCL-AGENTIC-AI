@@ -135,6 +135,9 @@ register_tool(ToolSpec(
     handler=attendance_today,
     requires=(('record-attendance', 'view'),),
     scope=Scope.LOCATION,
-    triggers=('attendance', 'present', 'absent', 'late', 'in', 'office',
-              'today', 'headcount', 'turnout', 'who', 'site', 'location'),
+    # No bare 'who' -- it is in every question about a person, including every
+    # leave question -- and no 'in', which is a stop word and never reaches
+    # scoring anyway.
+    triggers=('attendance', 'present', 'absent', 'late', 'office',
+              'today', 'headcount', 'turnout', 'site', 'location'),
 ))

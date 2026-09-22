@@ -61,12 +61,6 @@ from .tools.results import Status
 
 logger = logging.getLogger('nexora_ai.agent')
 
-#: Tools offered when a message matches nothing in particular. The two things
-#: people ask an HR assistant first, so an unfocused opening question gets a
-#: useful answer instead of a shrug.
-DEFAULT_TOOLS = ('leave_balance', 'my_leave_requests')
-
-
 class TurnResult:
     """What a completed turn produced, for the runtime to store."""
 
@@ -125,9 +119,14 @@ class AgentLoop:
         if access is not None:
             capabilities = resolve(access, budget=self.budget)
             message_text = history[-1].content if history else ''
+            # No fallback set. A message that matches no tool gets no tools,
+            # and the model is told so -- see `agent/tools/router.py`. Handing
+            # a small model a default tool is handing it an instruction to use
+            # one, which is how "hello" came to be answered with somebody's
+            # leave balance.
             offered = router.select(
                 capabilities.allowed, message_text, self.budget,
-                recent_names=recent_tools, default_names=DEFAULT_TOOLS,
+                recent_names=recent_tools,
             )
             ledger.offer(offered)
 

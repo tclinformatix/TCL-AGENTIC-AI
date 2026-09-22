@@ -92,23 +92,47 @@ def capability_message(capabilities, offered, budget):
     asked directly*.
     """
     lines = []
+    summaries = capabilities.summaries()
 
     if offered:
         lines.append(
             "Tools available to you on this message are listed separately. "
             "Use one when the user asks for information it covers."
         )
-    else:
-        # The single most important sentence in the whole prompt, for the model
-        # that produced the incident. It had no tools and was never told.
+    elif summaries:
+        # The ordinary no-tools turn, and since a message matching nothing now
+        # gets nothing, this is what "hello" is answered from. Two failures to
+        # avoid at once: answering a data question out of memory, and
+        # volunteering an incapacity that is not real. The tools are missing
+        # from *this* message because this message did not ask for anything;
+        # the next one that does will have them. An assistant that meets "what
+        # can you do?" with "I'm currently unable to access the system" has
+        # said something false about itself, and they will not ask twice.
         lines.append(
-            "You have NO tools on this message. You cannot look anything up and "
-            "you cannot change anything. Answer from the conversation only, and "
-            "say plainly that you cannot check or do anything that needs system "
-            "data."
+            "No tool is loaded for THIS message, so you cannot look anything "
+            "up or change anything right now. This nearly always means the "
+            "message was not a request for system data -- a greeting, a "
+            "thank-you, a question about you -- so reply normally and briefly. "
+            "Do NOT say you are unable to access the system or that you have "
+            "no access to their data: you do, on a message that asks for "
+            "something specific, and the list below is what you can be asked "
+            "for. If they want one of those things, ask them to say which and "
+            "you will look it up on the next message. Never answer a question "
+            "about their data from memory and never invent it."
+        )
+    else:
+        # Nothing routed *and* nothing they could ever be offered. Here the
+        # incapacity is real and permanent for this user, so it is stated
+        # flatly. This is the sentence the model that produced the incident
+        # needed and never had.
+        lines.append(
+            "You have NO tools on this message and this user holds no "
+            "permissions you could use. You cannot look anything up and you "
+            "cannot change anything. Answer from the conversation only, and "
+            "say plainly that you cannot check or do anything that needs "
+            "system data."
         )
 
-    summaries = capabilities.summaries()
     if summaries:
         shown = summaries if budget.verbose_tool_descriptions else summaries[:8]
         lines.append(

@@ -32,10 +32,16 @@ ask follow-ups — "and last month?" carries none of the words that selected the
 tool the first time. Without this, the second question in every pair routes to
 nothing.
 
-**A tie is broken toward fewer tools, not more.** When nothing scores, the
-model gets a small default set rather than the whole catalogue: on a minimal
-tier an unfocused question is better answered with "here is what I can look up"
-than with a lucky guess among twenty options.
+**Nothing matched means nothing is offered.** Not a default set -- that was
+tried, and it is wrong for a reason worth writing down: a small model calls
+whatever it is handed. Offering `leave_balance` as a fallback did not mean "use
+this if it is relevant", it meant "do this", and the assistant answered "hello"
+with the user's leave balance. The message that matches no tool is usually not
+a request for data at all -- a greeting, a thank-you, "what can you do?" -- and
+the right reply to those comes from the model with no tools in front of it. A
+genuine request the scoring misses costs one turn, and the model still knows
+what it could have done, because the prompt lists what this user may ask for
+whether or not any tool is offered.
 """
 import re
 
@@ -90,7 +96,14 @@ def score(spec, terms, recent_names=(), text=''):
     if not terms:
         return total
 
-    haystack_name = spec.name.replace('_', ' ')
+    # Whole words, both here and for the summary below. A bare ``in`` against
+    # either is a substring test, and two-letter words are inside everything:
+    # "hi" scored against `bulk_leave_decision` because its summary contains
+    # "this", and "ok" against `approve_leave_request` because of "look". So
+    # saying "ok" put the approval tool in front of a model that calls what it
+    # is offered.
+    name_words = set(spec.name.split('_'))
+    summary_words = set(_WORD.findall(spec.summary.lower()))
 
     for term in terms:
         # An explicit trigger word is the strong signal: these are chosen per
@@ -99,7 +112,7 @@ def score(spec, terms, recent_names=(), text=''):
             total += 3.0
             continue
         # The tool's own name, which is usually made of the same words.
-        if term in haystack_name:
+        if term in name_words:
             total += 2.0
             continue
         # A trigger that contains the term ("attendance" matching "attendances",
@@ -109,7 +122,7 @@ def score(spec, terms, recent_names=(), text=''):
                if len(term) > 3 and len(trigger) > 3):
             total += 1.5
             continue
-        if term in spec.summary.lower():
+        if term in summary_words:
             total += 0.5
 
     # Continuity for follow-up questions. Small enough that it never outranks a
@@ -120,11 +133,14 @@ def score(spec, terms, recent_names=(), text=''):
     return total
 
 
-def select(specs, message, budget, recent_names=(), default_names=()):
+def select(specs, message, budget, recent_names=()):
     """The tools to offer for this message, at most ``budget.max_tools``.
 
-    ``recent_names`` are tools called earlier in this conversation;
-    ``default_names`` are the fallbacks for a message that matches nothing.
+    ``recent_names`` are tools called earlier in this conversation, which keep a
+    small advantage so that follow-ups still reach the tool they are about.
+
+    An empty list is a real answer: see the module docstring. This message is
+    not about anything the catalogue covers, and the model is told so.
     """
     specs = list(specs)
     if not specs or not budget.supports_tools:
@@ -142,8 +158,7 @@ def select(specs, message, budget, recent_names=(), default_names=()):
     hits = [(value, spec) for value, spec in scored if value > 0]
 
     if not hits:
-        defaults = [spec for spec in specs if spec.name in default_names]
-        return defaults[:budget.max_tools]
+        return []
 
     # Sorted by score, then by name so the order is stable across turns --
     # an unstable tool order in the prompt is a source of inconsistent answers

@@ -578,8 +578,13 @@ register_tool(ToolSpec(
     scope=Scope.LOCATION,
     triggers=('leave', 'requests', 'pending', 'applied', 'team', 'employees',
               'staff', 'outstanding', 'status'),
-    phrases=('which leaves are pending', 'pending leave', 'leave requests',
-             'outstanding requests', 'applied for leave', 'team leave'),
+    # No bare 'pending leave': it matches any sentence containing both words,
+    # including "approve all my pending leave", which is an action and belongs
+    # to `bulk_leave_decision`. A phrase naming a topic must not outrank one
+    # naming what the user wants done.
+    phrases=('which leaves are pending', 'leave requests',
+             'outstanding requests', 'applied for leave', 'team leave',
+             'pending leave requests', 'leaves are pending'),
     denied_hint=(
         'You do not have access to other employees\' leave requests. Your '
         'Nexora administrator can grant you employee-leave-management:view.'
