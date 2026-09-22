@@ -242,3 +242,64 @@ class ProposedCardsTests(SimpleTestCase):
         self.assertEqual(messages[-1].role, 'user')
         for block in blocks:
             self.assertIn(block, messages)
+
+
+class HistoryIsProseTests(SimpleTestCase):
+    """What a stored turn becomes when it is replayed into a prompt.
+
+    `Message.tool_calls` is an **audit log**, not a transcript turn. It holds
+    what the grounding ledger recorded -- `{"tool": "leave_balance", "status":
+    "ok", ...}` -- and for a long time `build_messages` handed it to the
+    provider as that provider's `tool_calls`.
+
+    There is no `name` key anywhere in that shape, so every replayed call went
+    out with an empty function name. OpenAI refuses the whole request for it
+    (`Invalid 'messages[9].tool_calls[0].function.name': empty string`), which
+    meant every message after the first successful lookup in a conversation
+    failed -- the user asked for their balance, got it, asked to apply for
+    leave, and the turn died. Ollama accepted the same thing silently and fed
+    the model a malformed assistant turn instead, which is the quieter and
+    worse of the two.
+
+    Correcting the shape would not have been enough. A provider that accepts an
+    assistant turn carrying `tool_calls` requires the matching `role: tool`
+    results to follow it, and nothing in this service ever stores one. What
+    those calls found is replayed separately and properly, as findings.
+    """
+
+    def _wire(self, history):
+        return build_messages(history)
+
+    def test_an_audit_log_never_leaves_as_a_tool_call(self):
+        row = a_row('assistant', 'You have 19 days left.')
+        row.tool_calls = [{'tool': 'leave_balance', 'status': 'ok',
+                           'service': 'hrm', 'mutating': False}]
+
+        for message in self._wire([a_row('user', 'balance?'), row]):
+            self.assertFalse(getattr(message, 'tool_calls', None),
+                             f'{message.role} turn carried tool_calls')
+
+    def test_no_replayed_turn_claims_to_answer_a_tool_call(self):
+        """`tool_call_id` on a replayed turn points at a call that is not in
+        the prompt, because the call it names was never stored either."""
+        row = a_row('assistant', 'Done.')
+        row.tool_call_id = 'call_1'
+
+        for message in self._wire([a_row('user', 'hi'), row]):
+            self.assertFalse(getattr(message, 'tool_call_id', None))
+
+    def test_the_words_still_survive(self):
+        """The turn is still context; only its bookkeeping is dropped."""
+        history = [a_row('user', 'balance?'),
+                   a_row('assistant', 'You have 19 days left.')]
+        content = [m.content for m in self._wire(history)]
+        self.assertIn('You have 19 days left.', content)
+
+    def test_a_turn_with_no_words_is_not_replayed_at_all(self):
+        """It used to survive on the strength of its audit log alone, which is
+        how an empty assistant turn reached the prompt."""
+        row = a_row('assistant', '')
+        row.tool_calls = [{'tool': 'leave_balance', 'status': 'ok'}]
+
+        self.assertNotIn('', [m.content for m in self._wire([row])
+                              if m.role == 'assistant'])

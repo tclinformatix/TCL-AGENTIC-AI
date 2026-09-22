@@ -515,3 +515,67 @@ class ReplayedToolCallShapeTests(SimpleTestCase):
 
         self.assertIsInstance(wire[1]['tool_calls'][0]['function']['arguments'], str)
         self.assertEqual(wire[2]['tool_call_id'], wire[1]['tool_calls'][0]['id'])
+
+
+class NamelessToolCallTests(SimpleTestCase):
+    """A tool call with no name is not a tool call.
+
+    The backends split on what they do with one, and both outcomes are bad.
+    OpenAI refuses the entire request -- `Invalid
+    'messages[9].tool_calls[0].function.name': empty string` -- so the turn
+    dies. Ollama accepts it and registers a function called `''`, which the
+    model then calls, and the turn quietly loses the ability to do anything.
+
+    Dropping it here means neither happens whatever built it.
+    """
+
+    def test_a_call_with_no_name_is_dropped(self):
+        from agent.providers.base import normalise_tool_calls
+
+        calls = normalise_tool_calls([
+            {'tool': 'leave_balance', 'status': 'ok'},   # an audit-log entry
+            {'id': 'c1', 'name': 'leave_balance', 'arguments': {}},
+        ])
+        self.assertEqual([c['function']['name'] for c in calls], ['leave_balance'])
+
+    def test_a_blank_name_counts_as_no_name(self):
+        from agent.providers.base import normalise_tool_calls
+
+        self.assertEqual(normalise_tool_calls([{'name': '   ', 'arguments': {}}]), [])
+
+    def test_a_message_carrying_only_nameless_calls_sends_an_empty_list(self):
+        """Not a list with a broken entry in it."""
+        from agent.providers.base import ChatMessage, normalise_messages
+
+        wire = normalise_messages([
+            ChatMessage(role='assistant', content='hi',
+                        tool_calls=[{'tool': 'leave_balance', 'status': 'ok'}]),
+        ])
+        self.assertEqual(wire[0]['tool_calls'], [])
+
+    def test_rubbish_in_the_list_does_not_raise(self):
+        from agent.providers.base import normalise_tool_calls
+
+        self.assertEqual(normalise_tool_calls([None, 'nonsense', 42]), [])
+
+
+class UnusableResponseTests(SimpleTestCase):
+    """What a 4xx that is not a rate limit says to the person reading it.
+
+    "The model server returned 400" is written for whoever reads the logs, and
+    it was being shown to somebody who had just asked to apply for leave. It
+    names no cause they can address and no next step, and a 4xx here means
+    *this service* built a malformed request -- true, but not theirs to fix.
+    """
+
+    def test_a_4xx_reads_as_something_a_person_can_act_on(self):
+        from agent.providers.openai_compatible import _unusable
+
+        message = _unusable(400)
+        self.assertNotIn('400', message)
+        self.assertIn('Nothing was changed', message)
+
+    def test_a_5xx_says_it_is_the_far_side_and_worth_retrying(self):
+        from agent.providers.openai_compatible import _unusable
+
+        self.assertIn('try again', _unusable(503).lower())

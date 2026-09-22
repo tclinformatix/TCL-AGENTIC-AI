@@ -211,7 +211,7 @@ class OpenAICompatibleProvider(LLMProvider):
                                     retry_after=wait,
                                 )
                             raise ProviderError(
-                                f"The model server returned {response.status_code}",
+                                _unusable(response.status_code),
                                 retryable=response.status_code >= 500,
                                 status_code=response.status_code,
                             )
@@ -327,3 +327,22 @@ def _rate_limited(wait):
         return f"The assistant has reached its usage limit. Please try again {when}."
     return ("The assistant has reached its usage limit with the model provider. "
             "Please try again shortly.")
+
+
+def _unusable(status_code):
+    """What to say about a failure the reader cannot do anything about.
+
+    "The model server returned 400" is a sentence written for whoever is
+    reading the logs, and it was being shown to somebody who had just asked for
+    a leave application. It names no cause they could address, suggests no next
+    step, and reads like the product is broken -- which, when a 4xx here means
+    this service built a malformed request, is true but not theirs to fix.
+
+    The status code stays in the log, where the person who can act on it will
+    look. What crosses to the panel says what happened and what to do instead.
+    """
+    if status_code >= 500:
+        return ("The assistant's model service is having trouble. "
+                "Please try again in a moment.")
+    return ("The assistant could not complete that request. Nothing was "
+            "changed. Please try again, or rephrase what you asked for.")

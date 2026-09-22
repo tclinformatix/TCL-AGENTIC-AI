@@ -196,14 +196,26 @@ def build_messages(history, attachments=None, conversation=None,
         # the assistant had said it teaches the model to produce error text.
         if row.role == 'assistant' and row.status in ('failed', 'pending'):
             continue
-        if not row.content and not row.tool_calls:
+        if not row.content:
             continue
-        messages.append(ChatMessage(
-            role=row.role,
-            content=row.content,
-            tool_calls=row.tool_calls or None,
-            tool_call_id=row.tool_call_id or None,
-        ))
+        # Prose only, and deliberately: `Message.tool_calls` is an *audit log*,
+        # not a transcript turn. It holds what the grounding ledger recorded --
+        # `{"tool": "leave_balance", "status": "ok", ...}` -- and replaying it
+        # as the provider's `tool_calls` produced a call whose function name was
+        # the empty string, because there is no `name` key in it to find.
+        #
+        # OpenAI rejects that outright, and the whole turn 400s: every message
+        # after the first successful lookup in a conversation, which is to say
+        # every conversation that had got anywhere. Ollama accepted it and fed
+        # the model a malformed assistant turn instead, which is the quieter
+        # and worse failure of the two.
+        #
+        # Correcting the shape would not be enough. A provider that accepts an
+        # assistant turn with `tool_calls` requires the matching `role: tool`
+        # results to follow it, and none are stored -- nothing in this service
+        # persists a tool turn. What those calls *found* is replayed properly
+        # and separately, as findings; see `carried_findings`.
+        messages.append(ChatMessage(role=row.role, content=row.content))
 
     # Late, but *before* the question rather than after it. Near the end is
     # where a small model attends, so this should not sit up with the persona

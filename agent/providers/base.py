@@ -12,10 +12,13 @@ backend was implemented first.
 """
 import abc
 import json
+import logging
 import math
 import re
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Optional
+
+logger = logging.getLogger('nexora_ai.agent')
 
 
 class ProviderError(Exception):
@@ -197,7 +200,19 @@ def normalise_tool_calls(calls, json_arguments=False):
     """
     wire = []
     for call in calls or []:
+        if not isinstance(call, dict):
+            continue
         inner = call.get('function') if isinstance(call.get('function'), dict) else call
+        if not (inner.get('name') or '').strip():
+            # A call with no name is not a call. Backends split on what they do
+            # with one: OpenAI refuses the entire request (`Invalid
+            # 'messages[9].tool_calls[0].function.name': empty string`), taking
+            # the turn down, while Ollama accepts it and registers a function
+            # called `''` for the model to call. Dropped here so neither
+            # happens, and logged, because reaching this means something
+            # upstream built a tool call out of something that was not one.
+            logger.warning("Dropping a tool call with no name: %.120s", call)
+            continue
         arguments = inner.get('arguments')
         if arguments is None:
             arguments = {}
