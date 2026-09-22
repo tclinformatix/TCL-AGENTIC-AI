@@ -352,7 +352,8 @@ def apply_leave_for_employee_preview(arguments, context):
         return ok(
             f"This cannot be submitted: "
             f"{clean(body.get('blocking_reason'), 'the request is not valid')}. "
-            f"Nothing has been created. Tell the user exactly this reason.",
+            f"Nothing has been created.",
+            note='Tell the user exactly this reason.',
             data=body,
             references=(links.approval_queue(),),
         )
@@ -453,7 +454,8 @@ def cancel_leave_for_employee_preview(arguments, context):
     if status.lower() != 'pending':
         return ok(
             f'That request is {status}, and only a pending request can be '
-            f'cancelled. Nothing has been changed. Tell the user this.',
+            f'cancelled. Nothing has been changed.',
+            note='Tell the user this.',
             data=body,
             references=links.references(links.leave_request(request_id)),
         )

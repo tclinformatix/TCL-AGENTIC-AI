@@ -74,11 +74,29 @@ class ToolResult:
     """One tool invocation's outcome."""
 
     status: str
-    #: Compacted, human-readable text for the model. Not JSON: a small model
-    #: reading a nested JSON blob spends its attention parsing rather than
-    #: answering, and a large one does not need the braces either. Built by the
-    #: tool from its own data, where the field names are known.
+    #: Compacted, human-readable text. Not JSON: a small model reading a
+    #: nested JSON blob spends its attention parsing rather than answering, and
+    #: a large one does not need the braces either. Built by the tool from its
+    #: own data, where the field names are known.
+    #:
+    #: **Two audiences read this**, which is the thing to hold on to when
+    #: writing one. The model reads it through :meth:`for_model`; the user
+    #: reads it in the findings panel beneath the reply, where it is rendered
+    #: verbatim. So it must be a statement of fact and nothing else. Anything
+    #: addressed to the model -- "Tell the user exactly this reason", "Do NOT
+    #: say it is approved" -- goes in ``note`` instead, or it is published to
+    #: the person as if the assistant were talking about them in the third
+    #: person.
     text: str = ''
+    #: Instructions for the model, which the user never sees.
+    #:
+    #: Kept apart from ``text`` rather than trusted to phrasing, because the
+    #: leak is silent: a handler that writes a stage direction into ``text``
+    #: still works, still reads correctly in the prompt, and shows the user a
+    #: sentence bossing an invisible third party around. It happened on the
+    #: apply-for-leave clash, which published "Tell the user exactly this
+    #: reason." underneath the reason.
+    note: str = ''
     #: The structured data, kept for logs, for the frontend, and for the
     #: analysis helpers. Never put in the prompt verbatim.
     data: object = None
@@ -108,6 +126,17 @@ class ToolResult:
     references: tuple = field(default_factory=tuple)
 
     @property
+    def for_user(self):
+        """The text as a person should read it.
+
+        What the findings panel renders. ``note`` is deliberately absent: it is
+        the half of the result addressed to the model, and the user reading the
+        assistant being instructed is the bug this property exists to make
+        impossible to reintroduce by accident.
+        """
+        return (self.text or '').strip()
+
+    @property
     def is_evidence(self):
         """Did this produce knowledge the assistant may assert?"""
         return self.status in Status.EVIDENCE
@@ -135,6 +164,8 @@ class ToolResult:
         front survives skimming in a way a polite sentence does not.
         """
         body = self.text or ''
+        if self.note:
+            body = f'{body}\n{self.note}'.strip()
         if self.scope_note and self.status in Status.EVIDENCE:
             body = f'{body}\n(Scope: {self.scope_note})'
         if limit and len(body) > limit:

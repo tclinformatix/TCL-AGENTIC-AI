@@ -401,12 +401,17 @@ def _outcome_message(result):
     by the time this is called, so the narration must not be allowed to fail the
     turn -- a leave request that exists in HRM and a reply that never arrived is
     the worst of both.
+
+    ``for_user`` rather than ``text``, because "verbatim" is the whole point: a
+    handler's instructions to the model are addressed to somebody who is not in
+    the room on this path, and printing them shows the user a sentence about
+    themselves in the third person.
     """
     if result.status == Status.OK:
-        return result.text or 'Done.'
+        return result.for_user or 'Done.'
     if result.status == Status.DENIED:
-        return result.text or 'You do not have permission to do that, so nothing was changed.'
-    return result.text or 'That did not go through, and nothing was changed.'
+        return result.for_user or 'You do not have permission to do that, so nothing was changed.'
+    return result.for_user or 'That did not go through, and nothing was changed.'
 
 
 #: What HRM says when it has no reason to give.

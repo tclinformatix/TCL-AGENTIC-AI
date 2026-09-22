@@ -247,7 +247,10 @@ class AgentLoop:
                     # the next question unanswerable.
                     findings.append({
                         'tool': call.get('name') or 'tool',
-                        'text': result.text,
+                        # `for_user`, never `text`: the panel is read by a
+                        # person, and a handler's instructions to the model
+                        # belong to the other audience. See ToolResult.note.
+                        'text': result.for_user,
                     })
 
                 if result.status == Status.PROPOSED and result.interaction:

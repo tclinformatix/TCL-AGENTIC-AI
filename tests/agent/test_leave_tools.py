@@ -480,10 +480,12 @@ class TheNamedPersonTests(SimpleTestCase):
         self.assertIn('Nothing from', result.text)
 
     def test_the_others_are_never_offered_as_theirs(self):
-        """They may be named to the model as context, but the model is told
-        in the same breath not to pass them off as the person asked for."""
+        """They are named to the model as context, and the model is told in
+        the same breath not to pass them off as the person asked for -- in
+        `note`, so the user is not shown the assistant being instructed."""
         result = self._preview({'employee': 'tanvir ahmed'})
-        self.assertIn('Do NOT offer', result.text)
+        self.assertIn('Do NOT offer', result.note)
+        self.assertNotIn('Do NOT', result.for_user)
 
     def test_a_two_word_name_still_matches_its_person(self):
         """The refusal must not be bought by breaking matching. Every token

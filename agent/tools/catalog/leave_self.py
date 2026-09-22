@@ -423,7 +423,8 @@ def _preview_card(context, chosen, start, end, reason):
                      if overlapping else links.my_requests())
         return ok(
             f'This leave request cannot be submitted: {note} Nothing has been '
-            f'created. Tell the user exactly this reason.',
+            f'created.',
+            note='Tell the user exactly this reason.',
             data=body,
             references=links.references(reference),
         )
@@ -537,8 +538,9 @@ def cancel_my_leave_preview(arguments, context):
         # rather than shown a button that fails.
         return ok(
             f'That leave request is {status}, and only a pending request can be '
-            f'cancelled here. Nothing has been changed. Tell the user this, and '
-            f'that they should speak to their approver.',
+            f'cancelled here. Nothing has been changed.',
+            note='Tell the user this, and that they should speak to their '
+                 'approver.',
             data=body,
             references=links.references(links.my_request(request_id)),
         )

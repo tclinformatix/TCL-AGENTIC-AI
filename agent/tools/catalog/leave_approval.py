@@ -310,8 +310,8 @@ def pending_leave_approvals(arguments, context):
             f'Nothing is the user\'s to decide yet. {len(later)} request(s) '
             'name them as an approver but are waiting on an earlier approver '
             'first:\n'
-            + '\n'.join(f'- {_describe(row)}' for row in later[:10])
-            + '\nDo NOT offer to approve or reject any of them.',
+            + '\n'.join(f'- {_describe(row)}' for row in later[:10]),
+            note='Do NOT offer to approve or reject any of them.',
             references=(links.approval_queue(),),
         )
 
@@ -336,12 +336,14 @@ def pending_leave_approvals(arguments, context):
         text += (
             f'\n\nA further {len(later)} name(s) them as an approver but are '
             'waiting on an earlier approver first, so they cannot act on them '
-            'yet. Mention this only if it is useful:\n'
+            'yet:\n'
             + '\n'.join(f'- {_describe(row)}' for row in later[:5])
         )
 
     return ok(
         text,
+        note=('Mention the ones waiting on an earlier approver only if it is '
+              'useful.') if later else '',
         data=mine,
         references=links.references(*chips, links.approval_queue()),
     )
@@ -407,10 +409,10 @@ def _pick_one(context, arguments, verb, stage_argument='approval_id'):
                 sorted({name(r, *PERSON, fallback='someone') for r in found})
             )
             return None, None, empty(
-                f'Nothing from {asked} is waiting for the user to {verb}. '
-                f'The queue holds requests from: {others}. '
-                f'Say plainly that {asked} has nothing waiting. Do NOT offer '
-                'any of the others as if they were theirs.',
+                f'Nothing from {asked} is waiting for the user to {verb}.',
+                note=(f'The queue holds requests from: {others}. Say plainly '
+                      f'that {asked} has nothing waiting. Do NOT offer any of '
+                      'the others as if they were theirs.'),
                 references=(links.approval_queue(),),
             )
         found = matches
@@ -425,7 +427,8 @@ def _pick_one(context, arguments, verb, stage_argument='approval_id'):
         return None, None, empty(
             f'The user is named as an approver on {waiting}, but it is not '
             f'their turn yet — an earlier approver has to go first, so they '
-            f'cannot {verb} it. Tell them that, and do not offer a card.',
+            f'cannot {verb} it.',
+            note='Tell them that, and do not offer a card.',
             references=(links.approval_queue(),),
         )
     found = ready
@@ -748,11 +751,14 @@ def bulk_leave_decision(arguments, context):
         ][:6]
         sentence += (
             f'\n{failed} could not be done:\n' + '\n'.join(reasons)
-            + '\nTell the user exactly which ones failed and why.'
         )
 
     return ok(
         sentence,
+        # This one is read twice over: the panel shows it, and `_outcome_message`
+        # uses it verbatim when the model cannot be reached. Both are the user.
+        note=('Tell the user exactly which ones failed and why.'
+              if failed else ''),
         data=data,
         references=links.references(links.approval_queue()),
     )
