@@ -210,3 +210,92 @@ class NoToolsPromptTests(SimpleTestCase):
 
         self.assertIn('NO tools', block)
         self.assertNotIn('you do, on a message that asks', block)
+
+
+class ContinuityDoesNotStickTests(SimpleTestCase):
+    """The follow-up bonus must not make a tool permanent.
+
+    From conversation "Wrong idea of work". Having used `apply_for_leave`
+    once, the bonus gave it a non-zero score on every later message -- and a
+    non-zero score is a hit. So "can you draft me an email to setup a meeting
+    with HR department?" was offered the leave tools, and "write in proper
+    format" was answered with a fourth leave card. The assistant could not
+    change the subject even when the user plainly had.
+
+    The bonus still has to exist: "and last month?" carries none of the words
+    that chose the tool the first time. What separates the two is not topic --
+    neither matches a trigger -- but whether the message has a subject of its
+    own at all.
+    """
+
+    def setUp(self):
+        self.specs = all_specs()
+        self.recent = ('apply_for_leave', 'leave_balance')
+
+    def _names(self, message):
+        return [
+            spec.name for spec in
+            router.select(self.specs, message, MINIMAL, recent_names=self.recent)
+        ]
+
+    def test_a_new_subject_drops_the_previous_tool(self):
+        """The previous tools go. Whether the new subject matches a tool of
+        its own is a separate question -- "attendance policy" reasonably
+        reaches the attendance tool -- and what must not survive is the leave
+        tool from two turns ago."""
+        for message in ('Can you draft me an email to setup a meeting with HR '
+                        'department?',
+                        'Write in proper format.',
+                        'summarise the attendance policy for me'):
+            with self.subTest(message=message[:32]):
+                offered = self._names(message)
+                self.assertEqual(
+                    [name for name in offered if name in self.recent], [],
+                    f'{message[:32]!r} still carried {offered}',
+                )
+
+    def test_a_message_with_no_subject_of_its_own_gets_nothing(self):
+        for message in ('Can you draft me an email to setup a meeting with HR '
+                        'department?', 'Write in proper format.'):
+            with self.subTest(message=message[:32]):
+                self.assertEqual(self._names(message), [])
+
+    def test_an_elliptical_follow_up_keeps_it(self):
+        self.assertIn('apply_for_leave', self._names('and last month?'))
+
+    def test_small_talk_drops_it_even_though_it_is_short(self):
+        """Short enough to look elliptical, and still not a request. Without
+        this the greeting bug comes back the moment a tool has been used."""
+        for message in ('hello', 'thanks', 'ok', 'hi there'):
+            with self.subTest(message=message):
+                self.assertEqual(self._names(message), [])
+
+    def test_a_real_request_still_routes_normally(self):
+        self.assertEqual(self._names('what is my leave balance')[0],
+                         'leave_balance')
+
+
+class SmallTalkTests(SimpleTestCase):
+    """What counts as a message that is not asking for anything."""
+
+    def test_the_whole_message_must_be_conversational(self):
+        self.assertTrue(router.is_small_talk('hello'))
+        self.assertTrue(router.is_small_talk('good morning!'))
+        self.assertTrue(router.is_small_talk('what can you do?'))
+
+    def test_a_word_of_small_talk_inside_a_request_does_not_count(self):
+        """"no" is conversational; "No, I want to apply for leave tomorrow"
+        is not, and treating it as such would strand a correction."""
+        self.assertFalse(router.is_small_talk(
+            'No i want to apply for a casual leave for tomorrow'
+        ))
+        self.assertFalse(router.is_small_talk('hi, what is my leave balance?'))
+
+    def test_a_long_message_is_never_small_talk(self):
+        self.assertFalse(router.is_small_talk(' '.join(['ok'] * 20)))
+
+    def test_an_empty_message_is_not_small_talk(self):
+        """Nothing to answer is not the same as a greeting, and the caller
+        should not get a different code path for it."""
+        self.assertFalse(router.is_small_talk(''))
+        self.assertFalse(router.is_small_talk(None))

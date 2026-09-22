@@ -51,7 +51,7 @@ from authentication.access_client import AccessUnavailable, snapshot_for
 from . import prompts
 from .budget import budget_for
 from .capabilities import resolve
-from .context import build_messages, carried_findings
+from .context import build_messages, carried_findings, proposed_cards
 from .grounding import ClaimGate, TurnLedger
 from .providers import StreamChunk
 from .tools import router
@@ -131,11 +131,15 @@ class AgentLoop:
             ledger.offer(offered)
 
         carried = carried_findings(history)
+        # Only findings set this. A card is what the assistant *offered*, not
+        # something it looked up, so it must not license a read claim.
         ledger.carried = carried is not None
+
+        cards = proposed_cards(await self._recent_cards())
 
         messages = self._build_prompt(
             history, attachments, profile, capabilities, offered, access_error,
-            carried,
+            [block for block in (carried, cards) if block is not None],
         )
 
         gate = ClaimGate(ledger, capabilities)
@@ -316,6 +320,32 @@ class AgentLoop:
             logger.warning("No access snapshot for %s: %s",
                            getattr(self.user, 'username', '?'), exc)
             return None, str(exc)
+
+    @sync_to_async
+    def _recent_cards(self):
+        """The last few cards this conversation raised, newest last.
+
+        Read live rather than frozen into the message, so a card the user has
+        since declined is described as declined. The assistant nagging about
+        something already refused is the same failure as it forgetting what it
+        proposed, one turn later.
+        """
+        from conversations.models import PendingInteraction
+
+        rows = list(
+            PendingInteraction.objects
+            .filter(conversation=self.conversation)
+            .order_by('-created_at')[:settings.NEXORA_AI_CARRIED_CARD_COUNT]
+        )
+        described = []
+        for row in reversed(rows):
+            payload = row.payload if isinstance(row.payload, dict) else {}
+            described.append({
+                'title': payload.get('title'),
+                'facts': payload.get('facts') or [],
+                'state': row.get_status_display().lower(),
+            })
+        return described
 
     def _build_prompt(self, history, attachments, profile, capabilities,
                       offered, access_error, carried=None):

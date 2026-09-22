@@ -66,6 +66,8 @@ class Claim:
     PROMISED_WRITE = 'promised_write'
     #: "I checked your balance", "you have 12 days left".
     PERFORMED_READ = 'performed_read'
+    #: The model wrote a tool call into its reply instead of making one.
+    FABRICATED_CALL = 'fabricated_call'
 
 
 # Assertions must be assertive. A question is a question -- "Would you like me
@@ -123,6 +125,38 @@ _PERFORMED_READ = re.compile(
     r"|\byou\s+have\s+\d+\s+(?:day|days|hour|hours|request|requests)\b",
     re.IGNORECASE,
 )
+
+#: A model writing out a tool call as its *reply*.
+#:
+#: Asked to draft an email -- something no tool covers and none is needed for
+#: -- llama3.2:3b answered with, verbatim and in full:
+#:
+#:     {"name": "send_email", "parameters": {"to": "hr@...", "subject": ...}}
+#:
+#: There is no send_email tool. The model invented the tool, the recipient and
+#: the address, and the panel printed the JSON to the user, who reasonably read
+#: it as the assistant having sent something.
+#:
+#: This slips past every pattern above because it asserts nothing: there is no
+#: verb, no "I have", nothing to negate or question. It is caught on shape
+#: instead. A reply that opens as a JSON object keyed by the words a tool call
+#: uses is never a legitimate answer -- the real ones come back on the tool_calls
+#: channel and never through the text stream -- so the shape alone is decisive
+#: and there is nothing to weigh.
+_FABRICATED_CALL = re.compile(
+    r'^[\s`]*(?:json)?\s*[\[{]\s*"?'
+    r'(?:name|function|function_call|tool|tool_name|tool_call|action|'
+    r'recipient_name|parameters|arguments)"?\s*:',
+    re.IGNORECASE,
+)
+
+#: Special tokens some builds emit around a tool call. If one of these reaches
+#: the text stream the model is calling something, not answering.
+_CALL_MARKER = re.compile(
+    r'<\|python_tag\|>|<function(?:=|call)|<tool_call>|\[TOOL_CALL\]',
+    re.IGNORECASE,
+)
+
 
 _PATTERNS = (
     (Claim.PERFORMED_WRITE, _PERFORMED_WRITE),
@@ -333,6 +367,14 @@ class ClaimGate:
 
         self.buffer += text
 
+        # Before anything else, and before a single character is released. A
+        # fabricated call carries no claim words, so `_safe_prefix_length`
+        # finds no anchor in it and would stream the whole blob out on the
+        # first chunk -- which is exactly what happened.
+        if not self.emitted.strip() and self._is_a_fabricated_call(self.buffer):
+            self._fail(Claim.FABRICATED_CALL, self.buffer)
+            return
+
         while True:
             match = _BOUNDARY.search(self.buffer)
             if not match:
@@ -380,6 +422,14 @@ class ClaimGate:
             yield sentence
             return
 
+        self._fail(claim, sentence)
+
+    @staticmethod
+    def _is_a_fabricated_call(text):
+        head = text.lstrip()
+        return bool(_FABRICATED_CALL.match(head) or _CALL_MARKER.search(head[:200]))
+
+    def _fail(self, claim, sentence):
         self.closed = True
         self.violation = {'claim': claim, 'sentence': sentence.strip()[:300]}
         self.ledger.violations.append(self.violation)
@@ -422,6 +472,14 @@ class ClaimGate:
                     "by you first, and I have not asked you to confirm anything, "
                     "so nothing has been created or changed."
                 )
+        elif claim == Claim.FABRICATED_CALL:
+            # Nothing was claimed and nothing was done -- the model simply
+            # answered in the wrong language. So this says what happened rather
+            # than retracting anything, and gets on with being useful.
+            body = (
+                "Sorry — I garbled that. Nothing was sent and nothing was "
+                "changed. Could you say again what you need?"
+            )
         else:
             body = (
                 "Let me correct that before you rely on it: I did not actually look "

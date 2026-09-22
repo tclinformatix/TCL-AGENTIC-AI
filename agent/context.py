@@ -110,6 +110,56 @@ def carried_findings(history, turns=None, limit=None):
     )
 
 
+def proposed_cards(cards):
+    """The cards this conversation has already put on screen.
+
+    Cards are invisible to the model that raised them, and that is a direct
+    consequence of two decisions that are each right on their own. The card's
+    contents never go into the reply text -- the model is told they are on
+    screen and to ask rather than restate, because when it restated them it
+    invented dates. And the card itself is structured data rendered from the
+    `PendingInteraction` row, not part of the transcript.
+
+    So the assistant proposed "1 day of Casual Leave on 22 September", said
+    only "please check the card", and on the next turn could not see either
+    half. When the user answered "no -- tomorrow and the day after", there was
+    nothing to correct against: it raised another card, blind, and the user
+    said no again. Three times.
+
+    This closes that loop. It is the model's own side of the conversation being
+    given back to it, which is the one thing a transcript is for, and it costs
+    a few dozen tokens a turn.
+
+    The status matters as much as the facts: a card that was declined must not
+    read as still waiting, or the assistant nags about something the user has
+    already said no to.
+    """
+    lines = []
+    for card in cards:
+        facts = ', '.join(
+            f"{fact.get('label')}: {fact.get('value')}"
+            for fact in (card.get('facts') or [])
+            if fact.get('label')
+        )
+        state = card.get('state') or 'waiting for an answer'
+        lines.append(
+            f"- {card.get('title') or 'A confirmation'}"
+            + (f" ({facts})" if facts else '')
+            + f" — {state}"
+        )
+
+    if not lines:
+        return None
+
+    return ChatMessage(role='system', content=(
+        "Confirmation cards you have already shown in this conversation, "
+        "newest last. These are what YOU proposed -- if the user is correcting "
+        "one ('no, I meant tomorrow'), change what they corrected and keep the "
+        "rest. Do not ask again for something already listed here.\n\n"
+        + '\n'.join(lines)
+    ))
+
+
 def build_messages(history, attachments=None, conversation=None,
                    user=None, profile=None, system=None, findings=None):
     """Turn stored rows into the message list a provider takes.
@@ -160,11 +210,13 @@ def build_messages(history, attachments=None, conversation=None,
     # -- but a system turn placed after the final user turn leaves the chat
     # template with a dangling role, and llama3.2 answers it by emitting the
     # word "assistant" as the first line of its reply.
-    if findings is not None:
+    extra = [findings] if isinstance(findings, ChatMessage) else list(findings or ())
+    if extra:
         cut = len(messages)
         while cut > 0 and messages[cut - 1].role == 'user':
             cut -= 1
-        messages.insert(cut, findings)
+        for offset, block in enumerate(extra):
+            messages.insert(cut + offset, block)
 
     document_text = attachment_context(attachments or [])
     if document_text:

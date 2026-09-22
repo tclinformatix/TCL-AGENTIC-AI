@@ -23,7 +23,7 @@ from types import SimpleNamespace
 
 from django.test import SimpleTestCase, override_settings
 
-from agent.context import build_messages, carried_findings
+from agent.context import build_messages, carried_findings, proposed_cards
 from agent.grounding import ClaimGate, TurnLedger
 
 
@@ -172,3 +172,73 @@ class WhatCarriedEvidenceJustifiesTests(SimpleTestCase):
         emitted += ''.join(gate.finish())
 
         self.assertNotIn('applied your leave', emitted)
+
+
+class ProposedCardsTests(SimpleTestCase):
+    """Giving the assistant back its own side of the conversation.
+
+    A card's contents reach the user and nothing else. The reply says "please
+    check the card" -- deliberately, because when the model described the card
+    it invented the dates -- and the card itself is rendered from a
+    `PendingInteraction` row rather than being part of the transcript. Both
+    decisions are right, and together they left the model unable to see what it
+    had just proposed.
+
+    From conversation "Wrong idea of work": the assistant proposed one day of
+    casual leave, the user answered "no -- tomorrow and the day after, for two
+    days", and the assistant raised another card knowing neither what it had
+    offered nor what was wrong with it. The user said no three times.
+    """
+
+    def _cards(self, *specs):
+        return [
+            {'title': title, 'facts': facts, 'state': state}
+            for title, facts, state in specs
+        ]
+
+    def test_the_facts_of_a_card_come_back(self):
+        block = proposed_cards(self._cards((
+            'Submit this leave request?',
+            [{'label': 'Leave type', 'value': 'Casual Leave'},
+             {'label': 'Dates', 'value': '22 September 2026'}],
+            'waiting for the user',
+        )))
+
+        self.assertIsNotNone(block)
+        self.assertEqual(block.role, 'system')
+        self.assertIn('Casual Leave', block.content)
+        self.assertIn('22 September 2026', block.content)
+
+    def test_it_says_a_correction_should_keep_the_rest(self):
+        """The instruction that turns "no, tomorrow" into an edit rather than
+        a fresh guess."""
+        block = proposed_cards(self._cards(
+            ('Submit this leave request?', [], 'waiting for the user'),
+        ))
+        self.assertIn('correcting', block.content)
+
+    def test_a_declined_card_is_described_as_declined(self):
+        """Read from the live row, not frozen when it was shown. An assistant
+        that keeps nagging about something already refused is the same failure
+        as one that forgets what it offered."""
+        block = proposed_cards(self._cards(
+            ('Submit this leave request?', [], 'declined'),
+        ))
+        self.assertIn('declined', block.content)
+        self.assertNotIn('waiting', block.content)
+
+    def test_no_cards_means_no_block(self):
+        self.assertIsNone(proposed_cards([]))
+
+    def test_cards_and_findings_can_both_be_carried(self):
+        history = a_history()
+        blocks = [carried_findings(history),
+                  proposed_cards(self._cards(('A card?', [], 'declined')))]
+
+        messages = build_messages(
+            history + [a_row('user', 'no, tomorrow')], findings=blocks,
+        )
+
+        self.assertEqual(messages[-1].role, 'user')
+        for block in blocks:
+            self.assertIn(block, messages)

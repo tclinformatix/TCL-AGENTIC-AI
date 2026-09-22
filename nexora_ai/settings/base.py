@@ -283,6 +283,13 @@ NEXORA_AI_CARRIED_FINDING_TURNS = _as_int(
 NEXORA_AI_CARRIED_FINDING_CHARS = _as_int(
     os.environ.get('NEXORA_AI_CARRIED_FINDING_CHARS'), 1500)
 
+# How many of the conversation's own confirmation cards are described back to
+# the model. Without this it cannot see what it proposed -- the details are on
+# the card, and the card is not part of the transcript -- so it cannot act on
+# "no, I meant tomorrow" and simply proposes again.
+NEXORA_AI_CARRIED_CARD_COUNT = _as_int(
+    os.environ.get('NEXORA_AI_CARRIED_CARD_COUNT'), 3)
+
 # How many prior messages are replayed to the model. Bounded on purpose: a
 # conversation that grows without limit would grow its own prompt cost without
 # limit, and on a self-hosted model that cost is your CPU.

@@ -261,3 +261,80 @@ class StreamingTests(SimpleTestCase):
         self.assertEqual(len(ledger.violations), 1)
         self.assertEqual(ledger.violations[0]['claim'], Claim.PERFORMED_WRITE)
         self.assertIn('updated your record', ledger.to_log()['violations'][0]['sentence'])
+
+
+class FabricatedToolCallTests(SimpleTestCase):
+    """A model that writes a tool call instead of making one.
+
+    From conversation "Wrong idea of work". Asked to draft an email -- which
+    needs no tool, and for which none exists -- the assistant replied, in full:
+
+        {"name": "send_email", "parameters": {"to": "hr@...", "subject": ...}}
+
+    The tool, the recipient and the address were all invented, and the panel
+    printed the JSON to the user, who could reasonably read it as mail having
+    been sent.
+
+    Every other pattern in this module works by finding an assertion. This one
+    asserts nothing: no verb, no "I have", nothing to negate, nothing to guard
+    with a question mark. It is caught on shape instead, and shape is enough to
+    be decisive -- a genuine tool call arrives on the provider's tool_calls
+    channel and never through the text stream, so JSON in the text stream is
+    always wrong however plausible it looks.
+
+    It also has to be caught before the first character is released. The
+    streaming gate lets through any prefix that cannot begin a claim, and
+    `{"name":` contains no anchor word at all, so the whole blob would go out
+    on the first chunk.
+    """
+
+    def _run(self, text, ledger=None):
+        gate = ClaimGate(ledger or TurnLedger())
+        out = ''.join(gate.feed(text)) + ''.join(gate.finish())
+        return gate, out
+
+    def test_a_json_tool_call_never_reaches_the_user(self):
+        gate, out = self._run(
+            '{"name": "send_email", "parameters": {"to": "hr@example.com"}}'
+        )
+        self.assertTrue(gate.closed)
+        self.assertNotIn('send_email', out)
+        self.assertNotIn('{', out)
+
+    def test_the_user_is_told_nothing_was_sent(self):
+        _gate, out = self._run('{"name": "send_email", "parameters": {}}')
+        self.assertIn('Nothing was sent', out)
+
+    def test_it_is_caught_even_when_the_blob_arrives_in_pieces(self):
+        """Streamed a few characters at a time, which is how it really
+        arrives."""
+        gate = ClaimGate(TurnLedger())
+        blob = '{"name": "send_email", "parameters": {"to": "hr@example.com"}}'
+        out = ''
+        for index in range(0, len(blob), 7):
+            out += ''.join(gate.feed(blob[index:index + 7]))
+        out += ''.join(gate.finish())
+
+        self.assertTrue(gate.closed)
+        self.assertNotIn('send_email', out)
+
+    def test_a_fenced_or_tagged_call_is_caught_too(self):
+        for blob in ('```json\n{"tool": "send_email"}\n```',
+                     '<|python_tag|>send_email(to="hr@example.com")',
+                     '{"function": "apply_for_leave", "arguments": {}}'):
+            with self.subTest(blob=blob[:24]):
+                gate, out = self._run(blob)
+                self.assertTrue(gate.closed, f'{blob!r} was let through')
+                self.assertNotIn('send_email', out)
+
+    def test_ordinary_prose_about_json_is_not_caught(self):
+        """The check is on the shape of the whole reply, not on a word."""
+        _gate, out = self._run(
+            'I cannot send email. The export is available as JSON from the '
+            'reports screen. '
+        )
+        self.assertIn('reports screen', out)
+
+    def test_a_reply_that_merely_contains_a_brace_is_fine(self):
+        _gate, out = self._run('Your leave policy code is {CL-2026}. ')
+        self.assertIn('CL-2026', out)

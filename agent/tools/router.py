@@ -57,6 +57,41 @@ you your
 
 _WORD = re.compile(r"[a-z0-9']+")
 
+#: How many content words a message may have and still count as a follow-up
+#: leaning on the previous turn. "and last month?" keeps two; "write in proper
+#: format" keeps three and is about something else entirely, as is "can you
+#: draft me an email" -- a new subject, whatever the last tool was.
+_ELLIPTICAL = 2
+
+
+#: Words a message can be made *entirely* of and still not be asking for
+#: anything: greetings, thanks, acknowledgements, and the handful of questions
+#: people put to an assistant about the assistant.
+#:
+#: Checked as a whole-message test, never word by word -- "no" is in here and
+#: "No, I want to apply for casual leave tomorrow" plainly is not small talk.
+#:
+#: This exists because the continuity bonus below is deliberately generous to
+#: short messages, and "hello" is short. Without it, saying hello *after* using
+#: a tool would re-offer that tool and, on a small model, re-run it.
+_CONVERSATIONAL = frozenset("""
+a am are afternoon alright any anyone are assist bye can cheers cool could day
+do doing evening fine good goodbye got great hello help hey hi how i is it
+later lovely me morning much name nice night no nothing ok okay please right
+so sure thank thanks thanx there u up want we welcome what who why yes you your
+""".split())
+
+#: Beyond this many words a message is saying something, whatever words it uses.
+_SMALL_TALK_WORDS = 6
+
+
+def is_small_talk(text):
+    """Is this message not a request for anything at all?"""
+    words = _WORD.findall((text or '').lower())
+    if not words or len(words) > _SMALL_TALK_WORDS:
+        return False
+    return all(word in _CONVERSATIONAL for word in words)
+
 
 def _terms(text):
     return [w for w in _WORD.findall((text or '').lower()) if w not in _STOP]
@@ -125,9 +160,19 @@ def score(spec, terms, recent_names=(), text=''):
         if term in summary_words:
             total += 0.5
 
-    # Continuity for follow-up questions. Small enough that it never outranks a
-    # clear signal for a different tool, large enough to break a zero-score tie.
-    if spec.name in recent_names:
+    # Continuity for follow-up questions -- but only for a message that reads
+    # like one. This used to be added unconditionally, which meant a tool kept
+    # a non-zero score on *every* later message in the conversation, and a
+    # non-zero score is a hit. Having once applied for leave, "can you draft me
+    # an email to HR?" was still offered `apply_for_leave`, and an offered tool
+    # gets called: the reply to "write in proper format" was another leave
+    # card.
+    #
+    # What separates "and last month?" from "draft me an email" is not the
+    # topic -- neither matches a trigger -- it is that the first carries almost
+    # no content of its own. An elliptical message is leaning on the previous
+    # turn; a message with its own subject has changed it.
+    if spec.name in recent_names and (total > 0 or len(terms) <= _ELLIPTICAL):
         total += 1.0
 
     return total
@@ -144,6 +189,11 @@ def select(specs, message, budget, recent_names=()):
     """
     specs = list(specs)
     if not specs or not budget.supports_tools:
+        return []
+
+    # Before the short-circuit below, not after: a greeting must get no tools
+    # whether the catalogue holds fifty or three.
+    if is_small_talk(message):
         return []
 
     if len(specs) <= budget.max_tools:
