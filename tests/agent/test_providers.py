@@ -253,3 +253,265 @@ class ToolWireShapeTests(SimpleTestCase):
             with self.subTest(provider=name):
                 payload = self._payload_for(factory(model='m', base_url='http://x'))
                 self.assertNotIn('tools', payload)
+
+
+class OpenAIDialectTests(SimpleTestCase):
+    """Learning what a particular backend will not accept.
+
+    "OpenAI-compatible" is a family, not a specification. OpenAI's own newer
+    models reject ``max_tokens`` in favour of ``max_completion_tokens``, accept
+    only the default ``temperature``, and refuse function tools on
+    ``/v1/chat/completions`` unless reasoning is explicitly off. vLLM, Groq,
+    Together and Ollama's ``/v1`` shim want the older spelling and would break
+    if the provider simply switched to the new one.
+
+    A table of which model wants which would be wrong the week after it was
+    written. The server already says exactly what it objected to, by parameter
+    name, in the 400 -- so the provider reads the refusal, adapts, and re-sends.
+
+    What makes this worth pinning is that the failure it replaces was silent in
+    the only way that matters: the body naming the offending parameter was read
+    and thrown away, so a one-word rename surfaced as "the model server
+    returned 400" and nothing else, on every single turn.
+    """
+
+    def setUp(self):
+        from agent.providers import openai_compatible
+
+        openai_compatible._DIALECT.clear()
+        self.addCleanup(openai_compatible._DIALECT.clear)
+
+    def _run(self, refusals, tools=None):
+        """Send one call against a server that refuses until it does not.
+
+        ``refusals`` is a list of error bodies to answer with, in order. Returns
+        every payload the provider sent, so a test can assert both what it
+        learned and that it stopped asking.
+        """
+        sent = []
+        queue = list(refusals)
+
+        class FakeResponse:
+            def __init__(self, body):
+                self.body = body
+                self.status_code = 400 if body else 200
+
+            async def aiter_lines(self):
+                yield 'data: [DONE]'
+
+            async def aread(self):
+                return (self.body or '').encode()
+
+        class FakeStream:
+            def __init__(self, body):
+                self.body = body
+
+            async def __aenter__(self):
+                return FakeResponse(self.body)
+
+            async def __aexit__(self, *exc):
+                return False
+
+        class FakeClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            def stream(self, method, url, json=None, **kwargs):
+                sent.append(json or {})
+                return FakeStream(queue.pop(0) if queue else None)
+
+        provider = OpenAICompatibleProvider(
+            model='gpt-5.6-luna', base_url='https://api.openai.com/v1',
+            temperature=0.2, max_tokens=1024,
+        )
+
+        async def run():
+            async for _ in provider.stream_chat(
+                [ChatMessage(role='user', content='hi')], tools=tools,
+            ):
+                pass
+
+        with mock.patch(
+            'agent.providers.openai_compatible.httpx.AsyncClient',
+            return_value=FakeClient(),
+        ):
+            asyncio.run(run())
+        return sent
+
+    @staticmethod
+    def _refusal(param, code=None, message='no'):
+        import json as _json
+
+        return _json.dumps(
+            {'error': {'message': message, 'param': param, 'code': code}}
+        )
+
+    def test_max_tokens_is_renamed_after_the_server_says_so(self):
+        sent = self._run([
+            self._refusal('max_tokens', 'unsupported_parameter'),
+        ])
+        self.assertEqual(len(sent), 2)
+        self.assertIn('max_tokens', sent[0])
+        self.assertNotIn('max_tokens', sent[1])
+        self.assertEqual(sent[1]['max_completion_tokens'], 1024)
+
+    def test_temperature_is_dropped_rather_than_sent_as_the_default(self):
+        """A model that accepts only its own default is one whose default this
+        service should not be restating."""
+        sent = self._run([
+            self._refusal('temperature', 'unsupported_value'),
+        ])
+        self.assertEqual(sent[0]['temperature'], 0.2)
+        self.assertNotIn('temperature', sent[1])
+
+    def test_reasoning_is_turned_off_only_for_a_call_that_carries_tools(self):
+        """The refusal names no `code`, so the parameter name is all there is
+        to match on -- and turning reasoning off is a real cost, so it is not
+        paid on turns with no tool to call."""
+        sent = self._run([self._refusal('reasoning_effort')], tools=[{
+            'name': 'leave_balance', 'description': 'd',
+            'parameters': {'type': 'object', 'properties': {}},
+        }])
+        self.assertNotIn('reasoning_effort', sent[0])
+        self.assertEqual(sent[1]['reasoning_effort'], 'none')
+
+        # Learned, but a toolless call is not refused and does not pay for it.
+        toolless = self._run([])
+        self.assertNotIn('reasoning_effort', toolless[0])
+
+    def test_all_three_are_learned_in_one_call(self):
+        """They arrive one at a time -- a server reports the first thing it
+        objects to -- and `gpt-5.6-luna` objects to all three."""
+        sent = self._run(
+            [
+                self._refusal('max_tokens', 'unsupported_parameter'),
+                self._refusal('temperature', 'unsupported_value'),
+                self._refusal('reasoning_effort'),
+            ],
+            tools=[{'name': 'leave_balance', 'description': 'd',
+                    'parameters': {'type': 'object', 'properties': {}}}],
+        )
+        self.assertEqual(len(sent), 4)
+        final = sent[-1]
+        self.assertEqual(final['max_completion_tokens'], 1024)
+        self.assertNotIn('temperature', final)
+        self.assertEqual(final['reasoning_effort'], 'none')
+
+    def test_what_it_learned_is_used_on_the_next_call_without_asking_again(self):
+        """Discovery costs one request per quirk per process, not per turn."""
+        self._run([self._refusal('max_tokens', 'unsupported_parameter')])
+        second = self._run([])
+        self.assertEqual(len(second), 1)
+        self.assertEqual(second[0]['max_completion_tokens'], 1024)
+
+    def test_a_refusal_it_cannot_act_on_is_raised_rather_than_retried(self):
+        from agent.providers.base import ProviderError
+
+        with self.assertRaises(ProviderError):
+            self._run([self._refusal('messages', 'invalid_request_error')] * 6)
+
+    def test_the_same_complaint_twice_stops_rather_than_looping(self):
+        """A quirk already applied and refused again means something else is
+        wrong. Re-sending the identical request would not terminate."""
+        from agent.providers.base import ProviderError
+
+        with self.assertRaises(ProviderError):
+            self._run([self._refusal('max_tokens', 'unsupported_parameter')] * 6)
+
+
+class ReplayedToolCallShapeTests(SimpleTestCase):
+    """The second round of a turn that used a tool.
+
+    Round one sends the question and gets back a tool call. Round two has to
+    send that call *back*, followed by its result, so the model can answer from
+    it. Every useful turn the assistant has goes through this, and the two
+    backends disagree about it twice:
+
+    * OpenAI wants ``function.arguments`` as a JSON **string** and rejects the
+      request with ``expected a string, but got an object`` otherwise. Ollama's
+      native ``/api/chat`` wants the object.
+    * OpenAI pairs a result with its call by ``tool_call_id`` and refuses a
+      ``role: tool`` turn without one. Ollama pairs by name and ignores it.
+
+    Neither shows up until a tool has actually been called, so both survived
+    the switch to a hosted model and turned every lookup into a 400 on the
+    round after the lookup succeeded.
+    """
+
+    def test_ollama_gets_arguments_as_an_object(self):
+        from agent.providers.base import normalise_tool_calls
+
+        calls = normalise_tool_calls(
+            [{'id': 'c1', 'name': 'leave_balance', 'arguments': {'year': 2026}}],
+        )
+        self.assertEqual(calls[0]['function']['arguments'], {'year': 2026})
+
+    def test_openai_gets_arguments_as_a_json_string(self):
+        from agent.providers.base import normalise_tool_calls
+
+        calls = normalise_tool_calls(
+            [{'id': 'c1', 'name': 'leave_balance', 'arguments': {'year': 2026}}],
+            json_arguments=True,
+        )
+        self.assertEqual(calls[0]['function']['arguments'], '{"year": 2026}')
+
+    def test_both_shapes_the_codebase_builds_are_accepted(self):
+        """`agent.loop` nests the call and `agent.runtime` leaves it flat. A
+        normaliser that handled only one would break whichever path it missed,
+        and the runtime's path is the one that narrates a completed write."""
+        from agent.providers.base import normalise_tool_calls
+
+        flat = {'id': 'outcome', 'name': 'apply_for_leave', 'arguments': {}}
+        nested = {'id': 'c1', 'type': 'function',
+                  'function': {'name': 'apply_for_leave', 'arguments': {}}}
+        for call in (flat, nested):
+            with self.subTest(shape=call.get('function') and 'nested' or 'flat'):
+                out = normalise_tool_calls([call])[0]
+                self.assertEqual(out['type'], 'function')
+                self.assertEqual(out['function']['name'], 'apply_for_leave')
+                self.assertTrue(out['id'])
+
+    def test_a_tool_result_carries_the_id_of_the_call_it_answers(self):
+        from agent.budget import BUDGETS, Tier
+        from agent.prompts import tool_result_message
+        from agent.tools.results import ok
+
+        message = tool_result_message(
+            'leave_balance', ok('5 days'), BUDGETS[Tier.ADVANCED],
+            call_id='call_abc',
+        )
+        self.assertEqual(message.role, 'tool')
+        self.assertEqual(message.tool_call_id, 'call_abc')
+
+    def test_a_tool_result_falls_back_to_the_name_when_there_is_no_id(self):
+        """The same fallback the assistant turn uses, so the pair still agree.
+        A backend that reports no id must still be answerable."""
+        from agent.budget import BUDGETS, Tier
+        from agent.prompts import tool_result_message
+        from agent.tools.results import ok
+
+        message = tool_result_message(
+            'leave_balance', ok('5 days'), BUDGETS[Tier.ADVANCED],
+        )
+        self.assertEqual(message.tool_call_id, 'leave_balance')
+
+    def test_the_openai_payload_is_valid_for_a_second_round(self):
+        """End to end on the wire shape: the exact message list the loop builds
+        after a tool has returned, as the provider would send it."""
+        from agent.providers.base import ChatMessage, normalise_messages
+
+        wire = normalise_messages([
+            ChatMessage(role='user', content='balance?'),
+            ChatMessage(role='assistant', content='', tool_calls=[{
+                'id': 'call_1', 'type': 'function',
+                'function': {'name': 'leave_balance', 'arguments': {'year': 2026}},
+            }]),
+            ChatMessage(role='tool', name='leave_balance', content='5 days',
+                        tool_call_id='call_1'),
+        ], json_arguments=True)
+
+        self.assertIsInstance(wire[1]['tool_calls'][0]['function']['arguments'], str)
+        self.assertEqual(wire[2]['tool_call_id'], wire[1]['tool_calls'][0]['id'])

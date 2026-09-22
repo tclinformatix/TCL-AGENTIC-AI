@@ -11,6 +11,7 @@ these three things, and anything larger would end up shaped like whichever
 backend was implemented first.
 """
 import abc
+import json
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Optional
 
@@ -144,16 +145,66 @@ class LLMProvider(abc.ABC):
         return {'provider': self.name, 'model': self.model, 'base_url': self.base_url}
 
 
-def normalise_messages(messages):
+def normalise_messages(messages, json_arguments=False):
     """Accept dicts or :class:`ChatMessage` and return wire dicts.
 
     Call sites build messages both ways -- the runtime uses the dataclass, tests
     and tools find dicts easier. Converting in one place keeps every provider
     from having to handle both.
+
+    ``json_arguments`` picks the dialect for a replayed tool call; see
+    :func:`normalise_tool_calls`.
     """
     wire = []
     for message in messages:
-        wire.append(message.to_dict() if isinstance(message, ChatMessage) else dict(message))
+        row = message.to_dict() if isinstance(message, ChatMessage) else dict(message)
+        if row.get('tool_calls'):
+            row['tool_calls'] = normalise_tool_calls(row['tool_calls'], json_arguments)
+        wire.append(row)
+    return wire
+
+
+def normalise_tool_calls(calls, json_arguments=False):
+    """The assistant's "I am calling these" turn, in wire shape.
+
+    Two things are fixed here, and both are the same mistake
+    :func:`normalise_tools` exists to prevent -- a shape assembled at the call
+    site, correct for the backend that happened to be configured.
+
+    **The envelope.** ``agent.loop`` builds the nested
+    ``{'type': 'function', 'function': {...}}`` form and ``agent.runtime``
+    builds a flat ``{'id', 'name', 'arguments'}`` one. Both are accepted here
+    and both leave nested, so neither call site has to know.
+
+    **The arguments.** OpenAI requires them as a **JSON string** and rejects the
+    request outright -- ``Invalid type for 'messages[6].tool_calls[0].function
+    .arguments': expected a string, but got an object`` -- while Ollama's native
+    ``/api/chat`` wants the object. This is not cosmetic and it is not rare: it
+    fires on the second round of any turn that used a tool, so on OpenAI every
+    single lookup would fail after the tool returned, which is every useful
+    turn the assistant has.
+    """
+    wire = []
+    for call in calls or []:
+        inner = call.get('function') if isinstance(call.get('function'), dict) else call
+        arguments = inner.get('arguments')
+        if arguments is None:
+            arguments = {}
+        if json_arguments and not isinstance(arguments, str):
+            arguments = json.dumps(arguments)
+        elif not json_arguments and isinstance(arguments, str):
+            # The other direction, for completeness: a call round-tripped
+            # through an OpenAI-shaped store must not reach Ollama as a string.
+            try:
+                arguments = json.loads(arguments)
+            except (TypeError, ValueError):
+                arguments = {}
+        name = inner.get('name') or ''
+        wire.append({
+            'id': call.get('id') or inner.get('id') or name,
+            'type': 'function',
+            'function': {'name': name, 'arguments': arguments},
+        })
     return wire
 
 

@@ -239,6 +239,25 @@ LLM_MODEL=...
 | `openai_compatible` | OpenAI, vLLM, LiteLLM, Together, Groq, Ollama's `/v1` |
 | `echo` | No model at all; streams the input back. For tests and for exercising the UI without a model server. |
 
+**"OpenAI-compatible" is a family, not a specification.** The backends agree
+about the response and disagree about the request, so `openai_compatible`
+*learns* what a particular server will not accept, from the 400 it sends back,
+and re-sends. Three quirks are known, all of them OpenAI's own newer models:
+`max_tokens` must be `max_completion_tokens`; `temperature` must be left at the
+default; function tools on `/v1/chat/completions` need `reasoning_effort: none`
+(the alternative OpenAI names is `/v1/responses`, a different request and
+response shape that would be its own provider). Discovery costs one request per
+quirk per process. A hardcoded table of model → dialect would be wrong the week
+after it was written, which is the same reasoning as the tier table in
+`agent/budget.py`.
+
+Two further differences are settled in `normalise_messages`, not by adapting,
+because they are structural: a replayed tool call's `arguments` go to OpenAI as
+a JSON **string** and to Ollama as an object, and a `role: tool` turn needs a
+`tool_call_id` for OpenAI while Ollama pairs by name. Both only appear on the
+round *after* a tool returns, so neither is visible until the assistant does
+something useful.
+
 **Adding one** — subclass `LLMProvider`, implement `stream_chat` and `health`,
 call `register_provider`. Nothing else changes.
 

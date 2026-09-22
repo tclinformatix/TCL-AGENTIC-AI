@@ -222,9 +222,13 @@ class AgentLoop:
                     result.status in Status.EVIDENCE and result.text
                 )
                 messages.append(
-                    prompts.tool_result_message(call.get('name') or 'tool',
-                                                result, self.budget,
-                                                panelled=panelled)
+                    prompts.tool_result_message(
+                        call.get('name') or 'tool', result, self.budget,
+                        panelled=panelled,
+                        # The same fallback `_assistant_tool_turn` uses, so the
+                        # result and the call it answers agree on the id.
+                        call_id=call.get('id') or call.get('name'),
+                    )
                 )
                 yield {'event': 'tool', 'data': {
                     'name': call.get('name'),

@@ -64,7 +64,11 @@ HONESTY_CONTRACT = (
     "you can do instead, and point the user to the right screen in Nexora.\n"
     "5. A tool result beginning with DENIED, UNAVAILABLE, INVALID or REFUSED "
     "means it did not work. Tell the user what happened. Never describe what "
-    "the result would have been."
+    "the result would have been.\n"
+    "6. Write plain prose. No Markdown: no **bold**, no ## headings, no "
+    "bullet lists, no tables, no backticks. Your reply is shown as plain "
+    "text, so any symbol you type for formatting is read by the user as a "
+    "symbol."
 )
 
 #: The short form, for a small model. Same rules, fewer words to lose track of.
@@ -76,7 +80,9 @@ HONESTY_CONTRACT_TERSE = (
     "3. Never say you did something unless a tool did it in this turn.\n"
     "4. Never state a number or fact that did not come from a tool result.\n"
     "5. If you cannot do it, say so plainly and say what you can do instead.\n"
-    "6. DENIED / UNAVAILABLE / INVALID / REFUSED means it did not work. Say so."
+    "6. DENIED / UNAVAILABLE / INVALID / REFUSED means it did not work. Say so.\n"
+    "7. Plain text only. No Markdown, no **, no #, no bullet lists, no "
+    "backticks -- the user sees the symbols."
 )
 
 
@@ -230,7 +236,7 @@ PANEL_NOTE = (
 )
 
 
-def tool_result_message(name, result, budget, panelled=False):
+def tool_result_message(name, result, budget, panelled=False, call_id=None):
     """One tool's outcome, as a turn in the conversation.
 
     Sent with ``role='tool'`` where the backend understands it. The text is
@@ -240,11 +246,20 @@ def tool_result_message(name, result, budget, panelled=False):
 
     ``panelled`` says the same rows are being rendered for the user as data, so
     the model's job is to introduce them rather than to reproduce them.
+
+    ``call_id`` must be the id of the call this answers. Ollama pairs a result
+    with its call by name and does not need it; OpenAI rejects the whole
+    request without it -- ``messages with role 'tool' must have a
+    'tool_call_id'`` -- so on a hosted model every turn that used a tool would
+    fail on the round *after* the tool returned, which is every turn that does
+    anything. It defaults to the name for the same reason the assistant turn
+    falls back to it: a backend that reports no id still has to be answerable.
     """
     content = result.for_model(limit=budget.tool_result_chars)
     if panelled:
         content += PANEL_NOTE
-    return ChatMessage(role='tool', name=name, content=content)
+    return ChatMessage(role='tool', name=name, content=content,
+                       tool_call_id=call_id or name)
 
 
 def outcome_message(outcome, follow_on=None):

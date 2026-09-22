@@ -8,6 +8,19 @@ the second provider implemented -- it is the cheapest possible way to make
 
 The wire format here *is* SSE: ``data: {...}`` frames terminated by
 ``data: [DONE]``.
+
+**One protocol, several dialects.** "OpenAI-compatible" is a family, not a
+specification, and the members disagree about the request even while agreeing
+about the response. OpenAI's own newer models reject ``max_tokens`` and want
+``max_completion_tokens``; several of them accept only the default
+``temperature``. vLLM, Groq, Together and Ollama's ``/v1`` shim want the older
+spelling and would break if this simply switched. A hardcoded list of which
+model wants which would be wrong the week after it was written -- that is the
+same trap the tier table in :mod:`agent.budget` is careful about, and here
+there is a better option: the server says exactly what it objected to, by name,
+in the 400. So this reads the refusal and adapts, once per model, and the
+second attempt is the one that runs. Discovery costs one request per quirk per
+process, and only on a backend that has the quirk.
 """
 import json
 import logging
@@ -18,6 +31,19 @@ from .base import (LLMProvider, ProviderError, StreamChunk, Usage,
                    normalise_messages, normalise_tools)
 
 logger = logging.getLogger('nexora_ai.agent')
+
+#: What a backend has told us it will not accept, keyed by ``(base_url,
+#: model)``. Class-level rather than per-instance because the registry rebuilds
+#: providers on a settings change and a quirk is a property of the far side,
+#: not of our object.
+_DIALECT = {}
+
+#: How many times one call may be re-sent after a refusal it can act on. Three
+#: quirks are known and all three appear together on ``gpt-5.6-luna``, so this
+#: is one more than that: enough to learn them all and still make the attempt
+#: that works. It exists to make a misread refusal terminate, not to retry a
+#: genuine failure.
+_MAX_ADAPTATIONS = 5
 
 
 class OpenAICompatibleProvider(LLMProvider):
@@ -30,48 +56,148 @@ class OpenAICompatibleProvider(LLMProvider):
             headers['Authorization'] = f'Bearer {self.api_key}'
         return headers
 
-    async def stream_chat(self, messages, tools=None, **options):
+    def _dialect(self):
+        return _DIALECT.setdefault((self.base_url, self.model), set())
+
+    def _payload(self, messages, tools, options):
+        """The request, in whatever dialect this backend has admitted to."""
+        quirks = self._dialect()
+
         payload = {
             'model': self.model,
-            'messages': normalise_messages(messages),
+            # OpenAI wants a replayed tool call's arguments as a JSON
+            # string; Ollama wants the object. See `normalise_tool_calls`.
+            'messages': normalise_messages(messages, json_arguments=True),
             'stream': True,
-            'temperature': options.get('temperature', self.temperature),
-            'max_tokens': options.get('max_tokens', self.max_tokens),
             # Not every backend supports this, but those that do report usage
             # on the final frame instead of leaving token counts unknown.
             'stream_options': {'include_usage': True},
         }
+
+        limit = options.get('max_tokens', self.max_tokens)
+        if limit:
+            payload['max_completion_tokens' if 'max_completion_tokens' in quirks
+                    else 'max_tokens'] = limit
+
+        # Only alongside tools, and only once the backend has asked for it.
+        # OpenAI's reasoning models refuse function tools on
+        # ``/v1/chat/completions`` unless reasoning is explicitly off -- the
+        # alternative they name is ``/v1/responses``, a different request and
+        # response shape that would be its own provider. Turning reasoning off
+        # is a real cost, so it is not paid on turns that have no tools to call
+        # and would not have been refused.
+        if tools and 'no_reasoning_with_tools' in quirks:
+            payload['reasoning_effort'] = 'none'
+
+        # Dropped entirely rather than sent as 1. A model that accepts only its
+        # default is a model whose default we should not be restating, and a
+        # backend that has no opinion gets the configured value as before.
+        if 'fixed_temperature' not in quirks:
+            payload['temperature'] = options.get('temperature', self.temperature)
+
         if tools:
             payload['tools'] = normalise_tools(tools)
+        return payload
 
+    def _learn(self, status_code, body):
+        """Read a refusal for something to change, and change it.
+
+        Returns ``True`` when the request is worth sending again. The backend
+        names the parameter and the kind of complaint, so this matches on those
+        two rather than on the prose, which is the half vendors reword.
+        """
+        if status_code != 400:
+            return False
+        try:
+            error = (json.loads(body) or {}).get('error') or {}
+        except (json.JSONDecodeError, AttributeError):
+            return False
+
+        param = (error.get('param') or '').strip()
+        code = (error.get('code') or '').strip()
+        quirks = self._dialect()
+
+        if param == 'max_tokens' and code == 'unsupported_parameter':
+            learned = 'max_completion_tokens'
+        elif param == 'temperature' and code in ('unsupported_value',
+                                                 'unsupported_parameter'):
+            learned = 'fixed_temperature'
+        elif param == 'reasoning_effort':
+            # No `code` on this one, so the parameter name is all there is to
+            # match on. That is enough: nothing else in the payload would make
+            # the server name this field.
+            learned = 'no_reasoning_with_tools'
+        else:
+            return False
+
+        if learned in quirks:
+            # Already applied and refused again: something else is wrong, and
+            # re-sending the identical request would loop.
+            return False
+
+        quirks.add(learned)
+        logger.info("%s at %s does not accept %s; using %s from now on",
+                    self.model, self.base_url, param, learned)
+        return True
+
+    async def stream_chat(self, messages, tools=None, **options):
         timeout = httpx.Timeout(
             self.request_timeout, connect=self.connect_timeout,
             read=self.request_timeout, write=self.connect_timeout,
         )
 
-        try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                async with client.stream(
-                    'POST', f'{self.base_url}/chat/completions',
-                    json=payload, headers=self._headers(),
-                ) as response:
-                    if response.status_code >= 400:
-                        body = (await response.aread()).decode('utf-8', 'replace')
-                        raise ProviderError(
-                            f"The model server returned {response.status_code}",
+        for _ in range(_MAX_ADAPTATIONS):
+            payload = self._payload(messages, tools, options)
+            try:
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    async with client.stream(
+                        'POST', f'{self.base_url}/chat/completions',
+                        json=payload, headers=self._headers(),
+                    ) as response:
+                        if response.status_code >= 400:
+                            body = (await response.aread()).decode('utf-8', 'replace')
+                            if self._learn(response.status_code, body):
+                                # Not a retry of a failed call: the call never
+                                # ran. Nothing has been yielded yet either, so
+                                # re-sending is invisible to the caller.
+                                continue
+                            # Logged in full. The body is the only place that
+                            # says *why*, and swallowing it is what turned a
+                            # one-word parameter rename into an opaque
+                            # "the model server returned 400".
+                            logger.warning(
+                                "Model server %s returned %s for %s: %.500s",
+                                self.base_url, response.status_code, self.model, body,
+                            )
                             # 429 is rate limiting: worth retrying, unlike the
-                            # rest of the 4xx range.
-                            retryable=response.status_code >= 500 or response.status_code == 429,
-                            status_code=response.status_code,
-                        )
-                    async for chunk in self._read(response):
-                        yield chunk
+                            # rest of the 4xx range -- and worth saying, because
+                            # it is the one 4xx the person reading the reply can
+                            # do something about. A hosted free tier can be as
+                            # low as 50 requests a day, which one afternoon of
+                            # testing spends, and "the model server returned
+                            # 429" sends somebody looking for a bug instead.
+                            raise ProviderError(
+                                "The assistant has hit its limit with the model "
+                                "provider. Please try again shortly."
+                                if response.status_code == 429 else
+                                f"The model server returned {response.status_code}",
+                                retryable=response.status_code >= 500
+                                or response.status_code == 429,
+                                status_code=response.status_code,
+                            )
+                        async for chunk in self._read(response):
+                            yield chunk
+                        return
 
-        except httpx.TimeoutException:
-            raise ProviderError("The assistant took too long to respond.", retryable=True)
-        except httpx.RequestError as exc:
-            logger.warning("Model server unreachable at %s: %s", self.base_url, exc)
-            raise ProviderError("The assistant is not available right now.", retryable=True)
+            except httpx.TimeoutException:
+                raise ProviderError("The assistant took too long to respond.",
+                                    retryable=True)
+            except httpx.RequestError as exc:
+                logger.warning("Model server unreachable at %s: %s", self.base_url, exc)
+                raise ProviderError("The assistant is not available right now.",
+                                    retryable=True)
+
+        raise ProviderError("The assistant is not available right now.", retryable=True)
 
     async def _read(self, response):
         # Tool calls arrive in fragments across many frames -- the name in one,

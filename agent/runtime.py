@@ -294,6 +294,8 @@ class AgentRuntime:
         ))
         messages.append(ChatMessage(
             role='tool', name=tool_name, content=instruction.content,
+            # Matching the id above. OpenAI refuses a tool turn without one.
+            tool_call_id='outcome',
         ))
 
         gate = ClaimGate(ledger)
