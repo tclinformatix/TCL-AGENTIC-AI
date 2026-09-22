@@ -241,6 +241,93 @@ class WireShapeTests(AuthenticatedAPITestCase):
         self.assertEqual(card['payload']['title'], 'Submit this leave request?')
 
 
+class SettledCardHonestyTests(AuthenticatedAPITestCase):
+    """What a card says about itself after it has been answered.
+
+    `status` cannot answer this. A write HRM refused settles as `answered`
+    exactly like one that succeeded -- deliberately, because a failed write
+    must not invite a second click on a call that may in fact have landed. So
+    the browser had nothing to distinguish them by, and rendered a grey tick
+    and the word "Confirmed." over a leave request that was never created,
+    directly above the assistant saying it had not worked.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.conversation = Conversation.objects.create(user_id=MY_ID)
+
+    def _card(self, **kwargs):
+        return PendingInteraction.objects.create(
+            conversation=self.conversation,
+            user_id=MY_ID,
+            kind='confirm',
+            payload=a_payload(),
+            tool_name='apply_for_leave',
+            arguments={},
+            expires_at=timezone.now() + timezone.timedelta(minutes=30),
+            **kwargs,
+        )
+
+    def test_a_refused_write_does_not_read_as_confirmed(self):
+        card = self._card(
+            status=PendingInteraction.Status.ANSWERED,
+            result={'status': 'refused', 'mutating': True},
+        )
+        self.assertEqual(card.outcome, 'failed')
+
+    def test_a_completed_write_reads_as_done(self):
+        card = self._card(
+            status=PendingInteraction.Status.ANSWERED,
+            result={'status': 'ok', 'mutating': True},
+        )
+        self.assertEqual(card.outcome, 'done')
+
+    def test_answering_a_card_that_asked_the_next_question_claims_nothing(self):
+        """A CHOICE card is answered and nothing ran. Neither "Confirmed." nor
+        "did not go through" is true of it."""
+        card = self._card(status=PendingInteraction.Status.ANSWERED, result=None)
+        self.assertEqual(card.outcome, 'answered')
+
+    def test_declining_and_expiring_keep_their_own_words(self):
+        self.assertEqual(
+            self._card(status=PendingInteraction.Status.CANCELLED).outcome,
+            'declined',
+        )
+        self.assertEqual(
+            self._card(status=PendingInteraction.Status.EXPIRED).outcome,
+            'expired',
+        )
+
+    def test_an_open_card_has_no_outcome_yet(self):
+        self.assertEqual(self._card().outcome, '')
+
+    def test_a_reopened_thread_carries_the_outcome_but_not_the_result(self):
+        """The whole point of a derived field. `result` holds HRM's own text
+        and the arguments the call was made with, and must not cross; the
+        verdict must."""
+        from conversations.models import Message
+
+        message = Message.objects.create(
+            conversation=self.conversation, role='assistant', content='Confirm?',
+        )
+        card = self._card(
+            message=message,
+            status=PendingInteraction.Status.ANSWERED,
+            result={'status': 'refused', 'text': 'Leave Policy no longer active'},
+        )
+
+        response = self.client.get(
+            reverse('conversations:conversation-detail',
+                    args=[self.conversation.id]),
+            **self.auth,
+        )
+        body = response.json()
+        row = next(r for r in body['messages'] if r['id'] == str(message.id))
+        self.assertEqual(row['interactions'][0]['outcome'], 'failed')
+        self.assertNotIn('Leave Policy no longer active', json.dumps(body))
+        self.assertEqual(str(card.id), row['interactions'][0]['id'])
+
+
 class OrderingTests(AuthenticatedAPITestCase):
     """The write is recorded before the reply is narrated."""
 

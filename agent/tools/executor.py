@@ -209,12 +209,36 @@ def execute(call, capabilities, context, budget):
                 "nothing was changed.",
                 service=spec.service, mutating=spec.mutating,
             )
-        # The handler wrote the card; the executor binds the action. Doing it
-        # here rather than in the handler means a preview physically cannot
-        # store arguments other than the ones that were just validated, however
-        # it was written.
+        # The handler wrote the card; the executor binds the action.
+        #
+        # The arguments are the preview's when it set any, and the validated
+        # ones only when it did not. That split is the important part, and it
+        # was briefly the other way round -- the executor overwrote whatever
+        # the preview had stored -- which broke every write that needed
+        # resolving before it could run.
+        #
+        # The reason the preview wins is that it is the half that did the
+        # looking up. `apply_for_leave` takes a leave *type* from the model
+        # ("casual") and deliberately has no `leave_policy_id` in its schema,
+        # because a model must never choose a policy id. The preview resolves
+        # the name against HRM's own eligible-policy list and stores the id it
+        # found. Replacing that with the cleaned call put the model's
+        # `{'leave_type': 'casual'}` on the card and dropped the id, so the
+        # click POSTed `leave_policy: None` and HRM answered "Requested object
+        # was not found" -- a card that previewed correctly and could never be
+        # submitted.
+        #
+        # Nothing is given up by trusting it. A preview is this service's own
+        # Python, not model output; it ran on arguments that were already
+        # cleaned and scoped; and `execute_confirmed` re-resolves capabilities
+        # and re-applies scope against a fresh snapshot before the handler sees
+        # any of it. The untrusted party is the model, and the model's call
+        # reaches the card only through a preview that chose to pass it on.
         result.interaction.tool_name = spec.name
-        result.interaction.arguments = dict(cleaned)
+        if not result.interaction.arguments:
+            # A card that asks which one -- a leave type, a request to cancel --
+            # resolves nothing itself and carries the call forward instead.
+            result.interaction.arguments = dict(cleaned)
 
     return result
 

@@ -25,12 +25,16 @@ class InteractionSerializer(serializers.ModelSerializer):
     """
 
     is_open = serializers.BooleanField(read_only=True)
+    #: Whether the thing the card offered actually happened. ``status`` alone
+    #: cannot say: a write that HRM refused settles as ``answered`` too, and a
+    #: reopened thread rendered it as "Confirmed.".
+    outcome = serializers.CharField(read_only=True)
 
     class Meta:
         model = PendingInteraction
         fields = [
             'id', 'kind', 'payload', 'status', 'chosen_option', 'is_open',
-            'expires_at', 'created_at',
+            'outcome', 'expires_at', 'created_at',
         ]
         read_only_fields = fields
 

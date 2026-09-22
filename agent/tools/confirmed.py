@@ -270,11 +270,8 @@ def _run(spec, interaction, extra, user, user_token, option, card, values):
             logger.info(
                 "HRM refused confirmed write %s: %s", spec.name, exc.message,
             )
-            return refused(
-                f"{_sentence(exc.message)} Nothing was changed. Tell the user "
-                f"this reason in your own words.",
-                service=spec.service, mutating=spec.mutating,
-            )
+            return refused(_refusal_note(exc.message),
+                           service=spec.service, mutating=spec.mutating)
         logger.warning("Confirmed write %s failed: %s", spec.name, exc)
         return unavailable(
             "That did not go through, and nothing was changed. Please try again "
@@ -410,6 +407,53 @@ def _outcome_message(result):
     if result.status == Status.DENIED:
         return result.text or 'You do not have permission to do that, so nothing was changed.'
     return result.text or 'That did not go through, and nothing was changed.'
+
+
+#: What HRM says when it has no reason to give.
+#:
+#: ``system_manager/utils/error_handler.py`` turns any uncaught exception into
+#: a sentence, and for the ones that are not the leave module's own rules the
+#: sentence describes HRM's internals: a ``DoesNotExist`` anywhere in the call
+#: becomes "Requested object was not found." Repeating that to somebody who
+#: asked for two days off tells them nothing, and it is the kind of blank a
+#: model fills in for itself -- the one that produced "the system doesn't allow
+#: me to make changes without a leave management tool", which is not true of
+#: this assistant and was invented to explain a sentence that explained nothing.
+_UNINFORMATIVE = (
+    'requested object was not found',
+    'related object does not exist',
+    'duplicate value not allowed',
+    'a required field is missing',
+    'you do not have permission to perform this action',
+)
+
+
+def _refusal_note(message):
+    """What to tell the model when the far side refused the write.
+
+    Two cases, and they need different instructions. When HRM gave a *rule* --
+    "Leave Policy no longer active", "Cannot take special leave, as other leave
+    is available" -- that rule is the entire answer and the model's job is to
+    repeat it. When it gave one of its generic internal sentences, there is no
+    reason to pass on, and the model must be told to say so plainly rather than
+    reach for an explanation of its own.
+    """
+    reason = _sentence(message)
+    if reason.rstrip('.').strip().lower() in _UNINFORMATIVE:
+        return (
+            "The system rejected this and gave no reason that means anything "
+            "to the user. Nothing was changed. Tell them it did not go through "
+            "and that they should try again from the Nexora leave screen. Do "
+            "NOT guess at a cause, and do NOT say you lack a tool, lack access "
+            "or are unable to make changes -- none of that is true and it is "
+            "not what happened."
+        )
+    return (
+        f"{reason} Nothing was changed. That sentence is the reason, and it "
+        f"came from the leave system itself: tell the user exactly that, in "
+        f"your own words. Do NOT add a cause of your own, and do NOT say you "
+        f"lack a tool or lack access."
+    )
 
 
 def _sentence(message):

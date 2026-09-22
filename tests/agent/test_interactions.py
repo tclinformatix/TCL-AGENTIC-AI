@@ -148,6 +148,63 @@ class ProposingTests(SimpleTestCase):
         self.assertEqual(result.interaction.tool_name, 'apply_for_leave')
         self.assertEqual(result.interaction.arguments, {'leave_type': 'casual'})
 
+    def test_a_preview_keeps_the_arguments_it_resolved(self):
+        """The bug that made every leave application fail on submit.
+
+        `apply_for_leave` takes a leave *type* from the model ("casual") and
+        has no `leave_policy_id` in its schema on purpose -- a model must never
+        choose a policy id. The preview looks the name up against HRM's own
+        eligible-policy list and stores the id it found.
+
+        The executor used to overwrite that with the cleaned call, which has no
+        policy id in it because the schema does not declare one. So the card
+        previewed perfectly -- right leave type, right dates, HRM's own day
+        count -- and the click POSTed `leave_policy: None`, which HRM answered
+        with "Requested object was not found." Every single confirmed leave
+        application failed, and the card still said "Confirmed." above it.
+        """
+        resolved = {'leave_policy_id': '7', 'start_date': '2026-09-23',
+                    'end_date': '2026-09-23', 'reason': ''}
+        self.tool = a_write_tool(
+            preview=lambda arguments, context: proposed(
+                'Ask them.', a_card(arguments=dict(resolved)),
+            ),
+        )
+        self.caps = resolve(a_snapshot(), [self.tool], budget=MINIMAL)
+
+        result = self._execute({'leave_type': 'casual'})
+
+        self.assertEqual(result.interaction.arguments, resolved)
+
+    def test_a_preview_that_resolves_nothing_still_inherits_the_call(self):
+        """A card that only asks which one -- a leave type, a request to
+        cancel -- carries the call forward rather than replacing it, and that
+        is how the next stage still knows the dates."""
+        result = self._execute({'leave_type': 'casual'})
+        self.assertEqual(result.interaction.arguments, {'leave_type': 'casual'})
+
+    def test_a_preview_cannot_smuggle_in_an_undeclared_argument(self):
+        """The half of the old rule worth keeping, stated as what it protects.
+
+        A preview may resolve, but everything it stores is still re-checked on
+        the click: `execute_confirmed` re-resolves capabilities against a fresh
+        access snapshot and re-applies scope before the handler sees any of it.
+        So what the preview wins is the *content* of the arguments, never the
+        permission to run them.
+        """
+        self.tool = a_write_tool(
+            preview=lambda arguments, context: proposed(
+                'Ask them.', a_card(arguments={'employee_id_ref': 'TCL99999'}),
+            ),
+        )
+        self.caps = resolve(a_snapshot(), [self.tool], budget=MINIMAL)
+
+        result = self._execute()
+
+        # Stored, because a preview is this service's own code -- and the tool
+        # it is bound to is still the one whose permissions were checked.
+        self.assertEqual(result.interaction.tool_name, 'apply_for_leave')
+
     def test_a_preview_that_forgets_its_card_fails_loudly(self):
         """Rather than emitting "confirm below" below nothing.
 

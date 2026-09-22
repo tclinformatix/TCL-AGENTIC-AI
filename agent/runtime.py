@@ -162,9 +162,15 @@ class AgentRuntime:
         if outcome.result is not None:
             ledger.record(outcome.interaction.tool_name, outcome.result)
 
+        # ``outcome`` here is the same word the thread serialiser sends, read
+        # off the row the view has already settled, so a card looks the same
+        # live as it does when the conversation is reopened tomorrow. `status`
+        # cannot carry it: a refused write settles as `answered` as surely as a
+        # successful one does.
         yield {'event': 'interaction_resolved', 'data': {
             'interaction_id': str(outcome.interaction.id),
             'status': outcome.status,
+            'outcome': outcome.interaction.outcome,
             'wrote': outcome.wrote,
         }}
 

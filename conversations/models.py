@@ -470,6 +470,43 @@ class PendingInteraction(models.Model):
             return False
         return timezone.now() < self.expires_at
 
+    @property
+    def outcome(self):
+        """What became of this card, in one word the browser may show.
+
+        A settled card used to render "Confirmed." on the strength of its
+        status alone, and ``answered`` is set whether the write succeeded or
+        failed -- deliberately, because a failed write must not invite a second
+        click. So a leave request HRM had refused sat on screen under a tick
+        and the word "Confirmed.", directly above the assistant saying it had
+        not worked. Whichever one the user believed, the panel had lied to them
+        once.
+
+        Derived from ``result`` rather than stored, so it cannot drift from the
+        row it describes. Only the verdict crosses the wire, never the result
+        itself: that holds HRM's own text and the arguments the call was made
+        with, and this field exists to be rendered.
+        """
+        from agent.tools.results import Status as ResultStatus
+
+        if self.status == PendingInteraction.Status.CANCELLED:
+            return 'declined'
+        if self.status == PendingInteraction.Status.EXPIRED:
+            return 'expired'
+        if self.status == PendingInteraction.Status.SUPERSEDED:
+            return 'superseded'
+        if self.status != PendingInteraction.Status.ANSWERED:
+            return ''
+
+        status = (self.result or {}).get('status')
+        if status == ResultStatus.OK:
+            return 'done'
+        if status is None or status == ResultStatus.PROPOSED:
+            # Answering asked the next question instead of finishing. Nothing
+            # ran, so neither "Confirmed." nor "Failed" is true of it.
+            return 'answered'
+        return 'failed'
+
     def settle(self, status, *, option='', response=None, result=None):
         """Close the card. Idempotent by the caller checking ``is_open`` first."""
         self.status = status

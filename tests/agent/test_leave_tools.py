@@ -642,3 +642,128 @@ class PolicyListEnvelopeTests(SimpleTestCase):
 
         self.assertIsNotNone(problem)
         self.assertIn('no leave types', problem)
+
+
+class ApplyingEndToEndTests(SimpleTestCase):
+    """The whole two-phase path for one leave application, in one test.
+
+    Every piece of this was already covered on its own and the feature was
+    still completely broken, which is the reason this class exists. The preview
+    built a correct card; the handler sent a correct POST for the arguments it
+    was given; the executor bound the card to its tool; ``execute_confirmed``
+    ran the handler. What nothing tested was the *join* -- and the join was
+    where the policy id was dropped, so every confirmed leave application in
+    the product failed with "Requested object was not found" while the card
+    above it said "Confirmed."
+
+    So this asserts the one thing that matters to a person using it: click
+    Submit on a card that says Casual Leave, and HRM receives a request for
+    casual leave.
+    """
+
+    START = '2026-09-23'
+
+    #: HRM's eligible-policy list, in its real envelope -- `MetadataBuilder`
+    #: nests it under the key the caller asked for.
+    POLICIES = {'leave': {'count': 2, 'next': None, 'results': [
+        {'id': 1, 'leave_type': 'Casual Leave'},
+        {'id': 4, 'leave_type': 'Sick Leave'},
+    ]}}
+
+    PREVIEW = {'leave_days': 1, 'can_submit': True, 'years': [
+        {'year': 2026, 'usable_leave_days': 5, 'days_in_year': 1, 'fits': True},
+    ]}
+
+    def _card_for(self, arguments):
+        """Phase one: the model calls the tool, and a card comes back."""
+        from agent.capabilities import resolve
+        from agent.tools.executor import execute
+        from agent.tools.registry import get_tool
+
+        def fake_get(path, context, params=None):
+            return self.PREVIEW if 'preview' in path else self.POLICIES
+
+        spec = get_tool('apply_for_leave')
+        context = a_context()
+        capabilities = resolve(context.access, [spec], budget=MINIMAL)
+
+        with mock.patch.object(leave_self, 'get', side_effect=fake_get):
+            result = execute(
+                {'name': 'apply_for_leave', 'arguments': arguments},
+                capabilities, context, MINIMAL,
+            )
+        return result
+
+    def test_the_card_shows_the_leave_type_the_user_asked_for(self):
+        result = self._card_for({'leave_type': 'casual', 'start_date': self.START})
+        self.assertEqual(result.status, Status.PROPOSED)
+        card = result.interaction
+        self.assertEqual(card.kind, Kind.CONFIRM)
+        facts = {fact.label: fact.value for fact in card.facts}
+        self.assertEqual(facts['Leave type'], 'Casual Leave')
+
+    def test_the_card_carries_the_resolved_policy_id_not_the_typed_name(self):
+        """`leave_policy_id` is deliberately absent from the tool's schema --
+        a model must never pick a policy id -- so it can only have come from
+        the preview resolving the name against HRM's own list."""
+        card = self._card_for(
+            {'leave_type': 'casual', 'start_date': self.START}
+        ).interaction
+        self.assertEqual(card.arguments['leave_policy_id'], '1')
+
+    def test_a_missing_end_date_becomes_the_start_date_on_the_card(self):
+        """A one-day leave is the common case, and an empty string reaches HRM
+        as a blank date rather than as a single day."""
+        card = self._card_for(
+            {'leave_type': 'casual', 'start_date': self.START, 'end_date': ''}
+        ).interaction
+        self.assertEqual(card.arguments['end_date'], self.START)
+
+    def test_clicking_submit_sends_hrm_that_leave_type(self):
+        """Phase two, and the assertion the whole class is for.
+
+        The body asserted here is the body HRM was separately confirmed to
+        accept; before the fix this POST carried ``leave_policy: None``.
+        """
+        from conversations.models import PendingInteraction
+
+        card = self._card_for(
+            {'leave_type': 'casual', 'start_date': self.START}
+        ).interaction
+
+        row = mock.Mock(
+            spec=[
+                'id', 'conversation_id', 'tool_name', 'arguments', 'stage',
+                'option_argument', 'payload', 'kind', 'status', 'is_open',
+            ],
+            id='i-1', conversation_id='c-1',
+            tool_name='apply_for_leave', arguments=dict(card.arguments),
+            stage=card.stage, option_argument='', kind='confirm',
+            payload={'kind': 'confirm', 'title': 'Submit this leave request?',
+                     'options': [{'id': 'submit', 'label': 'Submit'}]},
+            status=PendingInteraction.Status.PENDING, is_open=True,
+        )
+
+        sent = {}
+
+        def fake_post(path, context, data=None):
+            sent['path'] = path
+            sent['data'] = data
+            return {'data': {'id': 2249, 'status': 'Pending'}}
+
+        from agent.tools import confirmed
+
+        context = a_context()
+        with mock.patch.object(confirmed, 'snapshot_for', return_value=context.access), \
+                mock.patch.object(leave_self, 'post', side_effect=fake_post):
+            outcome = confirmed.execute_confirmed(
+                row, None, 'token', 'submit', {},
+            )
+
+        self.assertEqual(outcome.status, PendingInteraction.Status.ANSWERED)
+        self.assertEqual(outcome.result.status, Status.OK)
+        self.assertTrue(outcome.wrote)
+        self.assertTrue(sent['path'].endswith('/create/'))
+        self.assertEqual(sent['data']['leave_policy'], '1')
+        self.assertEqual(sent['data']['leave_start_date'], self.START)
+        self.assertEqual(sent['data']['leave_end_date'], self.START)
