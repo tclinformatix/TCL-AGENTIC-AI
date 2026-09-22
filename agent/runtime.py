@@ -189,7 +189,6 @@ class AgentRuntime:
             follow_on = await self._store_follow_on(outcome.follow_on, assistant)
             if follow_on is not None:
                 ledger.record(outcome.follow_on.tool_name, outcome.result)
-                yield {'event': 'interaction', 'data': follow_on}
 
         if follow_on is None and not outcome.wrote:
             # The model narrates a success. Nothing else.
@@ -226,6 +225,12 @@ class AgentRuntime:
 
         for piece in _chunks(text):
             yield {'event': 'delta', 'data': {'text': piece}}
+
+        # After the text, like the references below it and for the same reason.
+        # The next question in a flow arrives with the sentence that asks it,
+        # not several seconds ahead of it.
+        if follow_on is not None:
+            yield {'event': 'interaction', 'data': follow_on}
 
         references = list(getattr(outcome.result, 'references', ()) or ())
         if references:

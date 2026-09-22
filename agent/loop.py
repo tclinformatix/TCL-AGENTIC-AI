@@ -251,16 +251,15 @@ class AgentLoop:
                     })
 
                 if result.status == Status.PROPOSED and result.interaction:
-                    # Stored before it is streamed. If the row cannot be
-                    # written there is nothing for a click to resolve against,
-                    # and showing a button that will 404 is worse than not
-                    # showing one -- so a failure here downgrades the turn to
-                    # prose rather than emitting the card anyway.
+                    # Stored now, streamed later. Writing the row here is what
+                    # lets a failure downgrade the turn to prose -- showing a
+                    # button that will 404 is worse than showing none -- but
+                    # the card itself is held until the text is out. See the
+                    # block below the loop for why.
                     stored = await self._store_interaction(result.interaction, message)
                     if stored is None:
                         continue
                     proposals.append(stored)
-                    yield {'event': 'interaction', 'data': stored}
 
         for piece in gate.finish():
             yield {'event': 'delta', 'data': {'text': piece}}
@@ -281,6 +280,14 @@ class AgentLoop:
         # explaining it is still being written.
         if findings:
             yield {'event': 'findings', 'data': {'items': findings}}
+
+        # The card belongs to the same beat as the sentence that introduces it.
+        # Emitted from inside the tool loop it arrived *first*, several seconds
+        # ahead of the narration, so the panel put a question with buttons on
+        # screen and only then began explaining what it was -- and the first
+        # thing the reader did was answer a question they had not read yet.
+        for proposal in proposals:
+            yield {'event': 'interaction', 'data': proposal}
 
         deduped = _unique_references(references)
         if deduped:

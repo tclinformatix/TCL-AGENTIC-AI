@@ -615,6 +615,25 @@ class EndToEndTests(TestCase):
         self.assertNotIn('tool_name', card)
         self.assertNotIn('arguments', card)
 
+    async def test_the_card_arrives_after_the_text_that_introduces_it(self):
+        """Order, not just presence.
+
+        The card used to be emitted from inside the tool loop, so it reached
+        the panel several seconds before the narration -- a question with
+        buttons on screen, and only then the sentence explaining what it was.
+        People answered a question they had not finished reading. The row is
+        still written inside the loop, because a card the server cannot resolve
+        must downgrade the turn to prose; only the streaming waits.
+        """
+        _text, events = await self._turn()
+        kinds = [e['event'] for e in events]
+
+        card = kinds.index('interaction')
+        self.assertIn('delta', kinds[:card],
+                      'the card arrived before a single word of the reply')
+        self.assertNotIn('delta', kinds[card:],
+                         'text was still arriving after the card')
+
     async def test_the_reply_does_not_claim_the_leave_was_applied(self):
         text, _events = await self._turn()
         self.assertNotIn('applied', text.lower())

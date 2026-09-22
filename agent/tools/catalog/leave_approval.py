@@ -31,6 +31,8 @@ HRM 400s a rejection with no comment, and so does a bulk rejection. That is not
 a validation quirk to route around -- an approver who rejects leave owes the
 person an explanation. So rejecting is an ``INPUT`` card, never a yes/no.
 """
+from difflib import SequenceMatcher
+
 from agent import links
 from agent.interactions import (
     ON_SCREEN,
@@ -60,8 +62,170 @@ READ_FEATURE = 'leave-approval'
 ACT_FEATURE = 'employee-leave-management'
 
 
+def _stage(row):
+    """Where a queue row sits in the approval chain, lowest first.
+
+    Mirrors HRM's own ``_approval_stage_index``: line manager, then department
+    head, then the signatory layers in order. It is duplicated here rather than
+    asked for because HRM does not send the index, and the ordering is what
+    decides which of a person's rows is the one they can actually act on.
+    """
+    if row.get('line_manager'):
+        return 0
+    if row.get('department_lead'):
+        return 1
+    try:
+        return 2 + int(row.get('signatory_layer_number'))
+    except (TypeError, ValueError):
+        return 2
+
+
+def _actionable(row):
+    """Whether it is this approver's turn on this request, right now.
+
+    HRM's queue answers "are you named on this?"; ``can_act_now`` answers "may
+    you decide it?", and the two differ constantly. A department head is named
+    the moment a request is created but cannot act until the line manager has
+    gone first, and `approve_leave` refuses those with a 400 -- so a card built
+    over one is a button that cannot work, offered to somebody who has every
+    reason to believe it will.
+
+    Missing means an HRM that predates the field, and there the old behaviour
+    is the safer default: showing a row that might not act beats hiding a whole
+    queue because one key is absent.
+    """
+    return row.get('can_act_now', True) is not False
+
+
+#: How close a misspelling may be and still count.
+#:
+#: Measured rather than guessed, and the margin is narrower than it looks.
+#: "lasker"/"laskar" scores 0.833 and must pass; "islam"/"aslam" scores 0.800
+#: and must not. That leaves almost nowhere to stand, and 0.82 does admit one
+#: uncomfortable pair -- "farhan"/"farhad", 0.833, two different people.
+#:
+#: Which is survivable only because of what sits either side of it. The strict
+#: pass runs first, so a real match is never displaced by a near one; both
+#: names would have to be in the same approval queue for the ambiguity to
+#: arise at all; and the result is a confirmation card naming the person,
+#: their leave type and their dates, which changes nothing until it is
+#: clicked. The cost of a wrong guess here is a card the user declines.
+_CLOSE_ENOUGH = 0.82
+
+#: Below this, near-misses are not typos -- they are different short names.
+#: "ali" and "abi" are two people, and a card that confuses them is a card that
+#: approves the wrong person's leave.
+_MIN_FUZZY_LENGTH = 4
+
+
+def _words(row):
+    """The name and employee id of a queue row, as lowercase words."""
+    text = (
+        name(row, *PERSON, fallback='') + ' ' + clean(row.get('employee_id'), '')
+    )
+    return [word for word in text.lower().replace('.', ' ').split() if word]
+
+
+def _token_matches(token, words):
+    """One word of what the user typed, against one row's words."""
+    if any(token in word for word in words):
+        return True
+    if len(token) < _MIN_FUZZY_LENGTH:
+        return False
+    return any(
+        SequenceMatcher(None, token, word).ratio() >= _CLOSE_ENOUGH
+        for word in words
+    )
+
+
+def _matching(found, wanted):
+    """Rows about the person the user named -- and only those.
+
+    Every word of what they said has to land somewhere in the name or the
+    employee id, so "tanvir ahmed" needs both. Matching on words rather than on
+    the whole string is what lets "safuan saifee" find "Safuan Alam Saifee",
+    which a plain substring test cannot.
+
+    **Exact first, then close.** People type names they have heard rather than
+    read -- "Mahit Lasker" for "Md. A Mahit Laskar" -- and a system that
+    answers a one-letter slip with "nobody by that name" is one people stop
+    using. But a near-miss must never beat a real match, so the fuzzy pass only
+    runs when the strict pass found nothing; otherwise the approver who
+    genuinely is in the queue could be edged out by somebody whose name merely
+    looks similar.
+
+    The safety net under all of it is that this chooses what to *show*, never
+    what to do. One match still renders a confirmation card naming the person,
+    their leave type and their dates, and nothing happens until it is clicked.
+    """
+    tokens = [token for token in wanted.replace('.', ' ').split() if token]
+    if not tokens:
+        return list(found)
+
+    rows_with_words = [(row, _words(row)) for row in found]
+
+    exact = [
+        row for row, words in rows_with_words
+        if all(any(token in word for word in words) for token in tokens)
+    ]
+    if exact:
+        return exact
+
+    return [
+        row for row, words in rows_with_words
+        if all(_token_matches(token, words) for token in tokens)
+    ]
+
+
+def _one_per_request(found):
+    """One row per leave request -- the earliest stage the caller holds.
+
+    The queue is a list of **approval rows**, not of requests, and one person
+    can hold several rows on the same request: HRM creates a line-manager row
+    and a department-head row whenever the policy sets both flags, and in a
+    small company the same person is often both. Left alone that reaches the
+    user as a card asking which of two identical lines they meant -- an
+    unanswerable question, because the two lines describe the same three days
+    of the same person's leave.
+
+    It is not only cosmetic. The rows are not interchangeable:
+
+    * ``{pk}/approve/`` on the department-head row 400s with "you cannot
+      approve this request at this time" while the line-manager row beneath it
+      is still pending, so half of the duplicate options were dead buttons.
+    * ``bulk-action/`` is keyed by LeaveRequest id, so a duplicate put the same
+      id into the list twice.
+
+    Keeping the lowest stage picks the row HRM will accept, and HRM's own
+    ``_cascade_consecutive_self_approvals`` then settles the caller's higher
+    rows on the same request inside the same transaction. One click, one
+    approval, which is what was being asked for.
+    """
+    best, order = {}, []
+    for row in found:
+        approval_id, request_id = _ids(row)
+        # An unreadable request id must not collapse unrelated rows into one,
+        # so those stay keyed by their own approval id and survive untouched.
+        key = f'request:{request_id}' if request_id else f'approval:{approval_id}'
+        if key not in best:
+            best[key] = row
+            order.append(key)
+        else:
+            # Actionable first, then earliest stage. A request where the caller
+            # holds both a row they may act on and one they may not should
+            # reach them as the row that works.
+            current = best[key]
+            better = (
+                (_actionable(row), -_stage(row))
+                > (_actionable(current), -_stage(current))
+            )
+            if better:
+                best[key] = row
+    return [best[key] for key in order]
+
+
 def _queue(context):
-    """The caller's pending approvals, flattened.
+    """The caller's pending approvals, flattened and one per request.
 
     The rows are ``merged`` on the way out, once, rather than at each of the
     eight places that read one. HRM serialises this queue as a
@@ -75,7 +239,9 @@ def _queue(context):
     found = rows(payload, 'approvals', 'pending')
     if found is None:
         return None
-    return [merged(row) for row in found if isinstance(row, dict)]
+    return _one_per_request(
+        merged(row) for row in found if isinstance(row, dict)
+    )
 
 
 def _describe(row):
@@ -117,7 +283,14 @@ def _ids(row):
 
 
 def pending_leave_approvals(arguments, context):
-    """Leave requests waiting on the caller to approve."""
+    """Leave requests waiting on the caller to approve.
+
+    Split into the ones they may decide now and the ones that are theirs but
+    not yet theirs to act on. Both belong in an answer to "what is waiting for
+    me" -- work coming your way is worth knowing about -- but they must not be
+    counted together, because the number people read off this line is the
+    number of decisions they think they are about to make.
+    """
     found = _queue(context)
     if found is None:
         return unavailable(
@@ -129,23 +302,47 @@ def pending_leave_approvals(arguments, context):
             references=(links.approval_queue(),),
         )
 
-    lines = [f'- {_describe(row)}' for row in found[:15]]
-    more = f'\n(and {len(found) - 15} more)' if len(found) > 15 else ''
+    mine = [row for row in found if _actionable(row)]
+    later = [row for row in found if not _actionable(row)]
+
+    if not mine:
+        return empty(
+            f'Nothing is the user\'s to decide yet. {len(later)} request(s) '
+            'name them as an approver but are waiting on an earlier approver '
+            'first:\n'
+            + '\n'.join(f'- {_describe(row)}' for row in later[:10])
+            + '\nDo NOT offer to approve or reject any of them.',
+            references=(links.approval_queue(),),
+        )
+
+    lines = [f'- {_describe(row)}' for row in mine[:15]]
+    more = f'\n(and {len(mine) - 15} more)' if len(mine) > 15 else ''
 
     chips = []
-    if len(found) <= 3:
+    if len(mine) <= 3:
         chips = [
             links.leave_request(
                 _ids(row)[1],
                 label=name(row, *PERSON, fallback='Request'),
             )
-            for row in found
+            for row in mine
         ]
 
+    text = (
+        f'{len(mine)} leave request(s) waiting for the user to approve:\n'
+        + '\n'.join(lines) + more
+    )
+    if later:
+        text += (
+            f'\n\nA further {len(later)} name(s) them as an approver but are '
+            'waiting on an earlier approver first, so they cannot act on them '
+            'yet. Mention this only if it is useful:\n'
+            + '\n'.join(f'- {_describe(row)}' for row in later[:5])
+        )
+
     return ok(
-        f'{len(found)} leave request(s) waiting for the user to approve:\n'
-        + '\n'.join(lines) + more,
-        data=found,
+        text,
+        data=mine,
         references=links.references(*chips, links.approval_queue()),
     )
 
@@ -159,9 +356,18 @@ def _pick_one(context, arguments, verb, stage_argument='approval_id'):
 
     Narrowing the queue to the one request the user means. The employee's name
     is how a person refers to these -- "approve Rahim's leave" -- so that is
-    what is matched, and an ambiguous or absent name produces a list to pick
-    from rather than a guess. Approving the wrong person's leave is not a
-    recoverable mistake.
+    what is matched, and an *absent* name produces a list to pick from rather
+    than a guess. Approving the wrong person's leave is not a recoverable
+    mistake.
+
+    A name that matches nothing is the opposite case and gets the opposite
+    treatment: an answer, not a list. It used to fall back to the whole queue,
+    which is how "approve Tanvir Ahmed's leave request" became a card offering
+    three other people's.
+
+    Being named on a row is also not the same as being able to decide it, so
+    rows whose turn has not come round are dropped here rather than turned into
+    a button HRM will refuse.
     """
     found = _queue(context)
     if found is None:
@@ -187,22 +393,45 @@ def _pick_one(context, arguments, verb, stage_argument='approval_id'):
             )
         return row, None, None
 
-    wanted = (arguments.get('employee') or '').strip().lower()
-    if wanted:
-        matches = [
-            r for r in found
-            if wanted in name(r, *PERSON, fallback='').lower()
-            or wanted in clean(r.get('employee_id'), '').lower()
-        ]
-        if len(matches) == 1:
-            return matches[0], None, None
-        found = matches or found
+    asked = (arguments.get('employee') or '').strip()
+    if asked:
+        matches = _matching(found, asked.lower())
+        if not matches:
+            # Never the rest of the queue. Falling back to `found` here is what
+            # answered "I want to approve Tanvir Ahmed's leave request" with a
+            # card offering three other people's leave -- the assistant looked
+            # like it had found what was asked for, and the only thing standing
+            # between that and approving a stranger's leave was the user
+            # reading the names on a card they had every reason to trust.
+            others = ', '.join(
+                sorted({name(r, *PERSON, fallback='someone') for r in found})
+            )
+            return None, None, empty(
+                f'Nothing from {asked} is waiting for the user to {verb}. '
+                f'The queue holds requests from: {others}. '
+                f'Say plainly that {asked} has nothing waiting. Do NOT offer '
+                'any of the others as if they were theirs.',
+                references=(links.approval_queue(),),
+            )
+        found = matches
 
-    if not found:
+    # Whose turn it is, not merely whose name is on it. A row the caller cannot
+    # act on yet is a card whose button HRM answers with a 400.
+    ready = [row for row in found if _actionable(row)]
+    if not ready:
+        waiting = ', '.join(
+            sorted({name(r, *PERSON, fallback='someone') for r in found})
+        )
         return None, None, empty(
-            f"Nobody matching that is waiting for the user to {verb}.",
+            f'The user is named as an approver on {waiting}, but it is not '
+            f'their turn yet — an earlier approver has to go first, so they '
+            f'cannot {verb} it. Tell them that, and do not offer a card.',
             references=(links.approval_queue(),),
         )
+    found = ready
+
+    if asked and len(found) == 1:
+        return found[0], None, None
 
     # Ask which one. Answering re-enters the preview with the approval id set,
     # so the user still sees the full details before deciding.
@@ -399,6 +628,20 @@ def bulk_leave_decision_preview(arguments, context):
             references=(links.approval_queue(),),
         )
 
+    # Only what the caller may actually decide. A tick-box that 400s on submit
+    # is worse than an absent one, and in a bulk card it fails quietly: the
+    # summary comes back "approved 4 of 6" and the two nobody can explain are
+    # the ones whose turn had not come.
+    blocked = [row for row in found if not _actionable(row)]
+    found = [row for row in found if _actionable(row)]
+    if not found:
+        return empty(
+            f'Nothing is the user\'s to {action} yet. {len(blocked)} request(s) '
+            'name them as an approver but are waiting on an earlier approver '
+            'first.',
+            references=(links.approval_queue(),),
+        )
+
     limit = getattr(getattr(context, 'budget', None), 'max_bulk_items', 0) or 20
     shown = found[:limit]
     trimmed = len(found) - len(shown)
@@ -414,6 +657,11 @@ def bulk_leave_decision_preview(arguments, context):
         )
 
     warnings = [f'This will {action} every request you tick, in one go.']
+    if blocked:
+        warnings.append(
+            f'{len(blocked)} more name you as an approver but are waiting on '
+            'an earlier approver, so they are not listed here.'
+        )
     if trimmed > 0:
         warnings.append(
             f'Showing the {len(options)} oldest of {len(found)}. '

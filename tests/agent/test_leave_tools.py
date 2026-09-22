@@ -44,6 +44,11 @@ def a_context(**kwargs):
     return ToolContext(**kwargs)
 
 
+def name_of(row):
+    """The employee name on a merged queue row."""
+    return row.get('employee_name')
+
+
 class LeaveBalanceTests(SimpleTestCase):
 
     def _run(self, payload):
@@ -282,6 +287,406 @@ class ApprovalIdTests(SimpleTestCase):
             result = leave_approval.pending_leave_approvals({}, a_context())
         hrefs = [ref['href'] for ref in result.references]
         self.assertIn('/leave-management/employee-leave-management/88', hrefs)
+
+
+class OneRowPerRequestTests(SimpleTestCase):
+    """One request must reach the user once, however many rows HRM holds.
+
+    From a real queue: leave request 2852 had **two** pending approval rows
+    naming the same approver -- one because they are the employee's line
+    manager, one because they are the department head -- since the policy sets
+    both `is_line_manager_first_signatory` and `is_department_lead_first_signatory`
+    and in a small company that is often one person. The approvals endpoint
+    returns both, correctly, and the assistant turned them into a card asking
+    which of two identical lines the user meant.
+
+    The pick is not arbitrary. HRM's department-head branch calls
+    ``_can_user_act_now()`` and 400s while the line-manager row below it is
+    still pending, so the *later* stage is a dead button. Approving the
+    earliest one cascades through the rest in HRM's own transaction.
+    """
+
+    #: Two rows, one request, in the order HRM happens to return them -- the
+    #: department-head row first, so a fix that merely kept the first row would
+    #: pass the count assertion and still send the id that 400s.
+    QUEUE = {'data': [
+        {
+            'id': 602,                  # department head -- second stage
+            'leave_request': 2852,
+            'status': 'Pending',
+            'department_lead': 'TCL10095',
+            'signatory_layer_number': 'Department Head',
+            'approver_type': 'Department Head',
+            'leave_request_details': {
+                'id': 2852,
+                'employee_id': 'TCL10105',
+                'employee_name': 'Md. Sakib Sami',
+                'leave_type': 'Casual Leave',
+                'start_date': '2026-09-18',
+                'end_date': '2026-09-20',
+                'days': 3,
+                'status': 'Pending',
+            },
+        },
+        {
+            'id': 601,                  # line manager -- first stage
+            'leave_request': 2852,
+            'status': 'Pending',
+            'line_manager': 'TCL10095',
+            'approver_type': 'Line Manager',
+            'leave_request_details': {
+                'id': 2852,
+                'employee_id': 'TCL10105',
+                'employee_name': 'Md. Sakib Sami',
+                'leave_type': 'Casual Leave',
+                'start_date': '2026-09-18',
+                'end_date': '2026-09-20',
+                'days': 3,
+                'status': 'Pending',
+            },
+        },
+    ]}
+
+    def _queue(self, payload=None):
+        with mock.patch.object(leave_approval, 'get',
+                               return_value=payload or self.QUEUE):
+            return leave_approval._queue(a_context())
+
+    def test_two_rows_on_one_request_collapse_to_one(self):
+        self.assertEqual(len(self._queue()), 1)
+
+    def test_the_row_kept_is_the_one_hrm_will_accept(self):
+        """The line-manager row, not the department-head row above it."""
+        self.assertEqual(self._queue()[0]['id'], 601)
+
+    def test_naming_the_person_no_longer_lands_on_a_choice_card(self):
+        """The reported symptom, exactly.
+
+        "Approve Md. Sakib Sami's casual leave" matched *both* rows, so the
+        one-match shortcut in `_pick_one` missed and the user was asked to
+        choose between two lines rendering the same words. One row per request
+        means the match is unique again and they get the confirmation card they
+        asked for.
+        """
+        with mock.patch.object(leave_approval, 'get', return_value=self.QUEUE):
+            result = leave_approval.approve_leave_preview(
+                {'employee': 'Sakib'}, a_context(),
+            )
+
+        card = result.interaction
+        self.assertEqual(card.kind, Kind.CONFIRM)
+        self.assertIn('Md. Sakib Sami', card.title)
+        self.assertEqual(card.arguments['approval_id'], 601)
+
+    def test_an_unnamed_request_is_offered_once_not_twice(self):
+        """With no name to go on the queue is still offered to pick from --
+        that is deliberate, approving the wrong person's leave is not
+        recoverable -- but it is offered as one option, not two."""
+        with mock.patch.object(leave_approval, 'get', return_value=self.QUEUE):
+            result = leave_approval.approve_leave_preview({}, a_context())
+
+        card = result.interaction
+        self.assertEqual(card.kind, Kind.CHOICE)
+        self.assertEqual(
+            [o.id for o in card.options if o.id != 'decline'], ['601'],
+        )
+
+    def test_the_list_counts_requests_not_approval_rows(self):
+        with mock.patch.object(leave_approval, 'get', return_value=self.QUEUE):
+            result = leave_approval.pending_leave_approvals({}, a_context())
+        self.assertIn('1 leave request(s)', result.text)
+        self.assertEqual(result.text.count('Md. Sakib Sami'), 1)
+
+    def test_bulk_never_offers_the_same_request_id_twice(self):
+        """Two ticks carrying one id is worse than a cosmetic duplicate: the
+        options are keyed by LeaveRequest id, so the list sent to
+        ``bulk-action/`` would name the same request twice."""
+        with mock.patch.object(leave_approval, 'get', return_value=self.QUEUE):
+            result = leave_approval.bulk_leave_decision_preview(
+                {'action': 'approve'}, a_context(),
+            )
+        ids = [o.id for o in result.interaction.options if o.id.isdigit()]
+        self.assertEqual(ids, ['2852'])
+
+    def test_different_requests_are_not_collapsed(self):
+        """The guard against fixing the duplicate by deleting the queue."""
+        payload = {'data': self.QUEUE['data'] + ApprovalIdTests.QUEUE['data']}
+        self.assertEqual(
+            sorted(row['id'] for row in self._queue(payload)), [501, 601],
+        )
+
+    def test_a_row_with_no_readable_request_id_still_survives(self):
+        """Unreadable ids must not all collapse onto one key and take each
+        other out -- that would turn a display bug into a missing approval."""
+        payload = {'data': [
+            {'id': 701, 'status': 'Pending', 'leave_request_details': {}},
+            {'id': 702, 'status': 'Pending', 'leave_request_details': {}},
+        ]}
+        self.assertEqual([row['id'] for row in self._queue(payload)], [701, 702])
+
+
+class TheNamedPersonTests(SimpleTestCase):
+    """Asking about one person must not answer about another.
+
+    From a real session: "I want to approve tanvir ahmed's leave request"
+    produced a card offering three other people's leave. Tanvir Ahmed had
+    nothing waiting; `_pick_one` matched nobody and fell back to the whole
+    queue with ``matches or found``. The assistant looked like it had found
+    what was asked for, and the only thing between that and approving a
+    stranger's leave was the user reading names on a card they had every
+    reason to trust.
+    """
+
+    def _row(self, approval_id, request_id, person, **extra):
+        row = {
+            'id': approval_id,
+            'leave_request': request_id,
+            'status': 'Pending',
+            'line_manager': 'TCL10095',
+            'approver_type': 'Line Manager',
+            'leave_request_details': {
+                'id': request_id,
+                'employee_id': f'TCL{request_id}',
+                'employee_name': person,
+                'leave_type': 'Casual Leave',
+                'start_date': '2026-09-18',
+                'end_date': '2026-09-20',
+                'days': 3,
+                'status': 'Pending',
+            },
+        }
+        row.update(extra)
+        return row
+
+    def setUp(self):
+        self.queue = {'data': [
+            self._row(174, 79, 'Safuan Alam Saifee'),
+            self._row(177, 80, 'Safuan Alam Saifee'),
+            self._row(12485, 2733, 'Md. A Mahit Laskar'),
+        ]}
+
+    def _preview(self, arguments):
+        with mock.patch.object(leave_approval, 'get', return_value=self.queue):
+            return leave_approval.approve_leave_preview(arguments, a_context())
+
+    def test_a_name_that_matches_nothing_offers_no_card_at_all(self):
+        result = self._preview({'employee': 'tanvir ahmed'})
+        self.assertEqual(result.status, Status.EMPTY)
+        self.assertIsNone(result.interaction)
+
+    def test_it_says_that_person_has_nothing_waiting(self):
+        result = self._preview({'employee': 'tanvir ahmed'})
+        self.assertIn('tanvir ahmed', result.text.lower())
+        self.assertIn('Nothing from', result.text)
+
+    def test_the_others_are_never_offered_as_theirs(self):
+        """They may be named to the model as context, but the model is told
+        in the same breath not to pass them off as the person asked for."""
+        result = self._preview({'employee': 'tanvir ahmed'})
+        self.assertIn('Do NOT offer', result.text)
+
+    def test_a_two_word_name_still_matches_its_person(self):
+        """The refusal must not be bought by breaking matching. Every token
+        has to appear, so "safuan saifee" finds "Safuan Alam Saifee" even
+        though it is not a substring of it."""
+        result = self._preview({'employee': 'safuan saifee'})
+        self.assertEqual(result.status, Status.PROPOSED)
+        self.assertEqual(result.interaction.kind, Kind.CHOICE)
+        self.assertEqual(
+            sorted(o.id for o in result.interaction.options if o.id != 'decline'),
+            ['174', '177'],
+        )
+
+    def test_one_match_goes_straight_to_the_confirmation(self):
+        result = self._preview({'employee': 'mahit'})
+        self.assertEqual(result.interaction.kind, Kind.CONFIRM)
+        self.assertIn('Md. A Mahit Laskar', result.interaction.title)
+
+    def test_an_employee_id_still_matches(self):
+        result = self._preview({'employee': 'TCL2733'})
+        self.assertEqual(result.interaction.kind, Kind.CONFIRM)
+
+
+class MisspeltNamesTests(SimpleTestCase):
+    """People type names they have heard, not names they have read.
+
+    "Mahit Lasker" for "Md. A Mahit Laskar" -- one letter out on a surname
+    nobody spells right first time. The strict matcher answered "nobody by
+    that name is waiting", which is a true sentence about the wrong question
+    and reads as the assistant being broken.
+
+    What must not be traded away for it: a near-miss can never beat a real
+    match, and a short name is never fuzzy-matched at all.
+    """
+
+    def _row(self, approval_id, request_id, person):
+        return {
+            'id': approval_id,
+            'leave_request': request_id,
+            'status': 'Pending',
+            'line_manager': 'TCL10095',
+            'can_act_now': True,
+            'leave_request_details': {
+                'id': request_id,
+                'employee_id': f'TCL{request_id}',
+                'employee_name': person,
+                'leave_type': 'Casual Leave',
+                'start_date': '2026-09-18',
+                'end_date': '2026-09-20',
+                'days': 3,
+            },
+        }
+
+    def setUp(self):
+        self.rows = [
+            self._row(1, 2733, 'Md. A Mahit Laskar'),
+            self._row(2, 79, 'Safuan Alam Saifee'),
+            self._row(3, 88, 'Tanvir Ahmed'),
+        ]
+
+    def _match(self, typed, rows=None):
+        """Through `_queue`, because that is what flattens HRM's wrapper --
+        matching against an unmerged row would test nothing real."""
+        with mock.patch.object(leave_approval, 'get',
+                               return_value={'data': rows or self.rows}):
+            found = leave_approval._queue(a_context())
+        return [
+            name_of(row) for row in leave_approval._matching(found, typed.lower())
+        ]
+
+    def test_a_surname_one_letter_out_still_finds_its_person(self):
+        self.assertEqual(self._match('Mahit Lasker'), ['Md. A Mahit Laskar'])
+
+    def test_the_honorific_need_not_be_typed(self):
+        self.assertEqual(self._match('mahit laskar'), ['Md. A Mahit Laskar'])
+
+    def test_a_middle_name_may_be_skipped(self):
+        self.assertEqual(self._match('safuan saifee'), ['Safuan Alam Saifee'])
+
+    def test_an_exact_match_is_never_beaten_by_a_near_one(self):
+        """The rule that keeps fuzziness safe. With a real "Ahmed" in the
+        queue, asking for Ahmed must not also drag in anyone who merely looks
+        like one."""
+        self.assertEqual(self._match('Tanvir Ahmed'), ['Tanvir Ahmed'])
+
+    def test_a_different_person_is_still_a_different_person(self):
+        self.assertEqual(self._match('Rahim Uddin'), [])
+
+    def test_short_names_are_matched_strictly(self):
+        """"Ali" and "Abi" are two people. Below four characters a near-miss
+        is not a typo, and confusing them would approve the wrong leave."""
+        rows = [self._row(9, 90, 'Abi Rahman')]
+        self.assertEqual(self._match('ali', rows), [])
+        # And the same row is found when spelt right, so the assertion above
+        # is about the threshold rather than about a broken fixture.
+        self.assertEqual(self._match('abi', rows), ['Abi Rahman'])
+
+    def test_an_employee_id_is_matched_exactly(self):
+        self.assertEqual(self._match('TCL2733'), ['Md. A Mahit Laskar'])
+
+    def test_a_misspelling_still_ends_at_a_card_that_names_the_person(self):
+        """The safety net. Fuzzy matching chooses what to show, never what to
+        do -- the user still reads the name before anything happens."""
+        with mock.patch.object(leave_approval, 'get',
+                               return_value={'data': self.rows}):
+            result = leave_approval.approve_leave_preview(
+                {'employee': 'Mahit Lasker'}, a_context(),
+            )
+        self.assertEqual(result.interaction.kind, Kind.CONFIRM)
+        self.assertIn('Md. A Mahit Laskar', result.interaction.title)
+
+
+class WhoseTurnItIsTests(SimpleTestCase):
+    """Named on a request is not the same as able to decide it.
+
+    HRM's queue answers "are you an approver on this?". `approve_leave`
+    enforces a different question -- `_can_user_act_now()` -- and refuses with
+    a 400 when a department head tries to go before the line manager. The
+    queue now reports `can_act_now` so the two agree, because a confirmation
+    button that cannot work is the worst thing this panel can render: the user
+    has already decided, and the failure arrives after the click.
+    """
+
+    def _row(self, approval_id, request_id, person, can_act, **extra):
+        row = {
+            'id': approval_id,
+            'leave_request': request_id,
+            'status': 'Pending',
+            'department_lead': 'TCL10095',
+            'can_act_now': can_act,
+            'approver_type': 'Department Head',
+            'leave_request_details': {
+                'id': request_id,
+                'employee_id': f'TCL{request_id}',
+                'employee_name': person,
+                'leave_type': 'Casual Leave',
+                'start_date': '2026-09-18',
+                'end_date': '2026-09-20',
+                'days': 3,
+            },
+        }
+        row.update(extra)
+        return row
+
+    def _with(self, rows_):
+        return mock.patch.object(leave_approval, 'get',
+                                 return_value={'data': rows_})
+
+    def test_a_request_waiting_on_someone_else_gets_no_card(self):
+        with self._with([self._row(601, 2852, 'Md. Sakib Sami', False)]):
+            result = leave_approval.approve_leave_preview(
+                {'employee': 'Sakib'}, a_context(),
+            )
+        self.assertEqual(result.status, Status.EMPTY)
+        self.assertIsNone(result.interaction)
+        self.assertIn('not', result.text.lower())
+        self.assertIn('turn', result.text.lower())
+
+    def test_the_queue_counts_only_what_the_user_can_decide(self):
+        with self._with([self._row(601, 2852, 'Sakib', False),
+                         self._row(602, 2853, 'Rahim', True)]):
+            result = leave_approval.pending_leave_approvals({}, a_context())
+        self.assertIn('1 leave request(s) waiting', result.text)
+        self.assertIn('Rahim', result.text)
+        # Still mentioned, because work coming your way is worth knowing about
+        # -- but counted apart from the decisions on offer.
+        self.assertIn('earlier approver', result.text)
+
+    def test_a_queue_of_nothing_actionable_reads_as_nothing_to_do(self):
+        with self._with([self._row(601, 2852, 'Sakib', False)]):
+            result = leave_approval.pending_leave_approvals({}, a_context())
+        self.assertEqual(result.status, Status.EMPTY)
+
+    def test_bulk_does_not_offer_a_tick_box_that_would_fail(self):
+        with self._with([self._row(601, 2852, 'Sakib', False),
+                         self._row(602, 2853, 'Rahim', True)]):
+            result = leave_approval.bulk_leave_decision_preview(
+                {'action': 'approve'}, a_context(),
+            )
+        ids = [o.id for o in result.interaction.options if o.id.isdigit()]
+        self.assertEqual(ids, ['2853'])
+        self.assertIn('earlier approver', ' '.join(result.interaction.warnings))
+
+    def test_the_actionable_row_wins_the_duplicate(self):
+        """Both rows are the same request. The one that works is the one the
+        user gets, regardless of which stage it sits at."""
+        blocked = self._row(602, 2852, 'Sakib', False)
+        works = self._row(601, 2852, 'Sakib', True)
+        works.pop('department_lead')
+        works['line_manager'] = 'TCL10095'
+        with self._with([blocked, works]):
+            self.assertEqual(
+                [r['id'] for r in leave_approval._queue(a_context())], [601],
+            )
+
+    def test_an_hrm_without_the_field_behaves_as_before(self):
+        """`can_act_now` is new. An older HRM omits it, and hiding a whole
+        queue because one key is absent is worse than the bug it fixes."""
+        row = self._row(601, 2852, 'Sakib', True)
+        row.pop('can_act_now')
+        with self._with([row]):
+            result = leave_approval.pending_leave_approvals({}, a_context())
+        self.assertEqual(result.status, Status.OK)
 
 
 class RejectingTests(SimpleTestCase):
