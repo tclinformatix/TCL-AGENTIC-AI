@@ -120,6 +120,65 @@ class OutcomeNarrationTests(TestCase):
         self.assertNotIn('not able to', text)
         self.assertNotIn('text-based', text)
 
+    async def test_a_failed_write_never_reaches_the_model_either(self):
+        """The same trap as the decline, wearing a different coat.
+
+        Handed an accurate outcome and asked to report it, llama3.2 answered
+        "I can help you apply for leave. What type of leave are you trying to
+        apply for?" in 6 of 6 samples -- greeting the user afresh moments after
+        their request had failed, mentioning neither the request nor the
+        failure. Two rounds of rewording the instruction moved that the wrong
+        way. The Python sentence was already correct; the fix is not to show it
+        to a model.
+        """
+        from agent.tools.results import refused
+
+        failed = refused('It did not go through, and nothing was changed.')
+        failed.mutating = True
+        provider = Recording(
+            reply='I can help you apply for leave. What type of leave?')
+
+        text = await self._stream(
+            self._make(PendingInteraction.Status.ANSWERED,
+                       'It did not go through, and nothing was changed.',
+                       result=failed),
+            provider,
+        )
+
+        self.assertEqual(provider.calls, [])
+        self.assertEqual(text, 'It did not go through, and nothing was changed.')
+
+    async def test_hrms_own_reason_survives_to_the_user(self):
+        """When HRM gives a rule rather than an error code, that rule is the
+        whole answer and is repeated rather than paraphrased."""
+        from agent.tools.results import refused
+
+        reason = 'Cannot take special leave, as other leave is available.'
+        failed = refused(f'{reason} Nothing was changed.')
+        failed.mutating = True
+
+        text = await self._stream(
+            self._make(PendingInteraction.Status.ANSWERED,
+                       f'{reason} Nothing was changed.', result=failed),
+            Recording(reply='something else entirely'),
+        )
+
+        self.assertIn(reason, text)
+
+    async def test_a_settled_card_is_not_narrated_either(self):
+        """"That one has already been dealt with" needs no rewording, and a
+        model asked to reword it has been known to offer to do it again."""
+        provider = Recording(reply='Shall I apply that leave for you?')
+        outcome = self._make(
+            PendingInteraction.Status.ANSWERED,
+            'That one has already been dealt with, so I have not done it twice.',
+        )
+
+        text = await self._stream(outcome, provider)
+
+        self.assertEqual(provider.calls, [])
+        self.assertIn('already been dealt with', text)
+
     async def test_a_completed_write_is_still_narrated_by_the_model(self):
         """The decline shortcut must not have turned narration off."""
         written = ok('Leave request submitted.')

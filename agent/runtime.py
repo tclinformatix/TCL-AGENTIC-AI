@@ -187,16 +187,36 @@ class AgentRuntime:
                 ledger.record(outcome.follow_on.tool_name, outcome.result)
                 yield {'event': 'interaction', 'data': follow_on}
 
-        if outcome.status == PendingInteraction.Status.CANCELLED and follow_on is None:
-            # Declining is not a failure, and it is not a result either: the
-            # user was asked, said no, and nothing happened. The Python
-            # sentence already says exactly that. Handing it to a model to
-            # reword can only lose, and did -- asked to explain "what went
-            # wrong" about an action that did not go wrong, it reached for the
-            # only explanation that fit and told the user it was a text-based
-            # assistant with no ability to apply leave, one bubble under the
-            # card it had just offered to apply leave with.
-            text = outcome.message or "No problem — I haven't done anything."
+        if follow_on is None and not outcome.wrote:
+            # The model narrates a success. Nothing else.
+            #
+            # Every other outcome of a click already has an exact sentence,
+            # written in Python by the code that knows what happened: declined,
+            # expired, already dealt with, or refused by HRM with or without a
+            # reason worth repeating. There is nothing for a model to add to
+            # any of them, and measurably something to lose.
+            #
+            # Declining was the first case, and the comment it earned is worth
+            # keeping: asked to explain "what went wrong" about an action that
+            # did not go wrong, the model reached for the only explanation that
+            # fit and told the user it was a text-based assistant with no
+            # ability to apply leave -- one bubble under the card it had just
+            # offered to apply leave with.
+            #
+            # A failed write turned out to be the same trap wearing a different
+            # coat. Handed an accurate outcome and asked to report it, llama3.2
+            # answered "I can help you apply for leave. What type of leave are
+            # you trying to apply for?" in 6 of 6 samples -- greeting the user
+            # afresh moments after their request had failed, mentioning neither
+            # the request nor the failure. Two rounds of rewording the
+            # instruction moved that number the wrong way. The sentence was
+            # already correct before the model saw it; the only way to keep it
+            # correct is not to show it to the model.
+            #
+            # The write itself is unaffected either way. This decides what the
+            # user is told, and being told the truth plainly beats being told
+            # something fluent.
+            text = outcome.message or "Nothing was changed."
         else:
             text = await self._narrate(outcome, ledger, follow_on=follow_on)
 

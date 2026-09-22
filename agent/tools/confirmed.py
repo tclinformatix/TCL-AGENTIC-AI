@@ -429,31 +429,32 @@ _UNINFORMATIVE = (
 
 
 def _refusal_note(message):
-    """What to tell the model when the far side refused the write.
+    """What to tell the user when the far side refused the write.
 
-    Two cases, and they need different instructions. When HRM gave a *rule* --
-    "Leave Policy no longer active", "Cannot take special leave, as other leave
-    is available" -- that rule is the entire answer and the model's job is to
-    repeat it. When it gave one of its generic internal sentences, there is no
-    reason to pass on, and the model must be told to say so plainly rather than
-    reach for an explanation of its own.
+    **Wording, not instructions.** Everything here can be shown to a person
+    unchanged, and sometimes is: :func:`_outcome_message` hands this straight
+    to the reader when the model cannot be reached, because a write that has
+    already been decided must not depend on a language model to be reported.
+    An earlier version of this put the *directions* here -- "tell them it did
+    not go through", "do NOT guess at a cause" -- which meant the fallback
+    path read the stage directions out to the user, and the model, told by
+    :func:`agent.prompts.outcome_message` to answer "using the wording below",
+    found no wording to use. What belongs to the model belongs in that
+    function, once, and what belongs to the user belongs here.
+
+    Two cases. When HRM gave a *rule* -- "Leave Policy no longer active",
+    "Cannot take special leave, as other leave is available" -- that rule is
+    the whole answer and it is repeated. When it gave one of its generic
+    internal sentences there is no reason to pass on, and saying so plainly
+    beats dressing up an error code as an explanation.
     """
     reason = _sentence(message)
     if reason.rstrip('.').strip().lower() in _UNINFORMATIVE:
         return (
-            "The system rejected this and gave no reason that means anything "
-            "to the user. Nothing was changed. Tell them it did not go through "
-            "and that they should try again from the Nexora leave screen. Do "
-            "NOT guess at a cause, and do NOT say you lack a tool, lack access "
-            "or are unable to make changes -- none of that is true and it is "
-            "not what happened."
+            "It did not go through, and nothing was changed. The leave screen "
+            "in Nexora is the quickest way to try again."
         )
-    return (
-        f"{reason} Nothing was changed. That sentence is the reason, and it "
-        f"came from the leave system itself: tell the user exactly that, in "
-        f"your own words. Do NOT add a cause of your own, and do NOT say you "
-        f"lack a tool or lack access."
-    )
+    return f"{reason} Nothing was changed."
 
 
 def _sentence(message):

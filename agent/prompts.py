@@ -304,10 +304,22 @@ def outcome_message(outcome, follow_on=None):
             "not in them, and do not offer to do it again."
         )
     else:
+        # The prohibitions live here rather than in the outcome text, because
+        # that text is shown to the user verbatim when the model cannot be
+        # reached. They are also narrow on purpose: an earlier, broader
+        # version forbade saying the assistant was "unable to make changes",
+        # which is one paraphrase away from the failure itself -- and half the
+        # time the model solved that by not reporting the failure at all and
+        # cheerfully asking what kind of leave the user wanted instead, having
+        # just been told their request had failed.
         instruction = (
-            "This action did NOT happen. Nothing was changed. Tell the user "
-            "plainly what went wrong, using the wording below, in one or two "
-            "short sentences. Never describe what the result would have been."
+            "This action did NOT happen. Nothing was changed. Say so in your "
+            "first sentence, using the wording below, and stop there -- one or "
+            "two short sentences in total. Do not ask what they want, do not "
+            "offer to start again, and never describe what the result would "
+            "have been. You DO have the ability to do this and the user does "
+            "have permission: this one attempt failed, so do not say you lack "
+            "a tool or lack access."
         )
 
     return ChatMessage(role='system', content=(

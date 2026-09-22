@@ -798,3 +798,58 @@ class HrmRefusalTests(TestCase):
 
         self.assertEqual(outcome.status, PendingInteraction.Status.ANSWERED)
         self.assertFalse(outcome.wrote)
+
+
+class RefusalWordingTests(SimpleTestCase):
+    """The sentence a refused write produces.
+
+    It has two readers and must suit both. The model is asked to report it --
+    and now, for a failed write, is not asked at all -- while the user is shown
+    it verbatim whenever the model cannot be reached, because a write that has
+    already been decided must not depend on a language model to be reported.
+
+    So it has to be *wording*. An earlier version put the directions here
+    instead ("tell them it did not go through", "do NOT guess at a cause"),
+    which meant the fallback path read the stage directions out to the user.
+    """
+
+    def _note(self, message):
+        from agent.tools.confirmed import _refusal_note
+
+        return _refusal_note(message)
+
+    def test_hrms_own_rule_is_repeated(self):
+        """HRM's leave module writes these for people already. Paraphrasing
+        one here would be this service inventing a reason again."""
+        note = self._note('Leave Policy no longer active')
+        self.assertIn('Leave Policy no longer active', note)
+        self.assertIn('Nothing was changed', note)
+
+    def test_a_generic_internal_error_is_not_offered_as_a_reason(self):
+        """"Requested object was not found." is what HRM's error handler says
+        for any uncaught DoesNotExist. It describes HRM's internals, means
+        nothing to somebody who asked for two days off, and is the kind of
+        blank a model fills in for itself."""
+        note = self._note('Requested object was not found.')
+        self.assertNotIn('Requested object', note)
+        self.assertIn('did not go through', note)
+
+    def test_no_refusal_reads_as_an_instruction(self):
+        """The property that makes it safe as the fallback shown to the user.
+
+        Checked over both branches, because the two are written separately and
+        only one of them was wrong last time.
+        """
+        for message in ('Requested object was not found.',
+                        'Leave Policy no longer active',
+                        'Cannot take special leave, as other leave is available',
+                        'You do not have permission to perform this action'):
+            with self.subTest(message=message[:32]):
+                note = self._note(message).lower()
+                for directive in ('tell the user', 'tell them', 'do not say',
+                                  'in your own words', 'do not guess'):
+                    self.assertNotIn(directive, note)
+
+    def test_a_stack_shaped_message_never_becomes_the_reply(self):
+        note = self._note('x' * 500)
+        self.assertNotIn('xxx', note)
