@@ -12,6 +12,8 @@ backend was implemented first.
 """
 import abc
 import json
+import math
+import re
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Optional
 
@@ -22,12 +24,21 @@ class ProviderError(Exception):
     ``retryable`` separates "the box is busy, ask again" from "the request was
     wrong, asking again will fail the same way". The runtime surfaces the
     difference to the user, because those need different words.
+
+    ``retry_after`` is how long until it is worth trying again, in seconds,
+    when the backend said. "Try again later" is not an answer anybody can act
+    on -- later is thirty seconds on a per-minute cap and most of a day on a
+    daily one, and a person told the vague version either gives up on something
+    that would have worked in a moment, or sits refreshing something that will
+    not work again today.
     """
 
-    def __init__(self, message, retryable=False, status_code=None):
+    def __init__(self, message, retryable=False, status_code=None,
+                 retry_after=None):
         self.message = message
         self.retryable = retryable
         self.status_code = status_code
+        self.retry_after = retry_after
         super().__init__(message)
 
 
@@ -227,3 +238,91 @@ def normalise_tools(tools):
     outside, from a model too small to use tools at all.
     """
     return [{'type': 'function', 'function': tool} for tool in tools]
+
+
+# -- rate limits --------------------------------------------------------------
+
+#: ``1h2m3.5s``, ``120ms``, ``28m48s``, ``0s`` -- the shape OpenAI uses in its
+#: ``x-ratelimit-reset-*`` headers and inside its own refusal text.
+_DURATION = re.compile(
+    r'(?:(?P<h>\d+(?:\.\d+)?)h)?'
+    r'(?:(?P<m>\d+(?:\.\d+)?)m(?!s))?'
+    r'(?:(?P<s>\d+(?:\.\d+)?)s)?'
+    r'(?:(?P<ms>\d+(?:\.\d+)?)ms)?',
+    re.IGNORECASE,
+)
+
+
+def parse_duration(text):
+    """Seconds from ``28m48s``-style text, or ``None``.
+
+    Deliberately strict about ``m`` versus ``ms``: read the wrong way round,
+    ``120ms`` becomes two minutes, and the user is told to come back after
+    lunch for a limit that cleared before they finished reading.
+    """
+    if text is None:
+        return None
+    match = _DURATION.fullmatch(str(text).strip())
+    if match is None or not any(match.groupdict().values()):
+        return None
+    parts = {key: float(value) for key, value in match.groupdict().items() if value}
+    return (parts.get('h', 0) * 3600 + parts.get('m', 0) * 60
+            + parts.get('s', 0) + parts.get('ms', 0) / 1000)
+
+
+def retry_after_seconds(headers=None, body=''):
+    """How long until this request is worth making again, in seconds.
+
+    Three sources, most authoritative first. ``Retry-After`` is the HTTP
+    standard and is trusted when present. ``x-ratelimit-reset-requests`` is
+    OpenAI's own countdown to the next free slot. Failing both, the refusal
+    text itself usually carries "Please try again in 28m48s", which is the only
+    source when a proxy has eaten the headers.
+
+    Returns ``None`` when nothing said, which the caller must treat as "unknown"
+    rather than as "immediately" -- guessing short here is how a client hammers
+    a backend that has just asked it to stop.
+    """
+    headers = headers or {}
+    lookup = {str(key).lower(): value for key, value in dict(headers).items()}
+
+    raw = lookup.get('retry-after')
+    if raw is not None:
+        try:
+            return max(0.0, float(str(raw).strip()))
+        except (TypeError, ValueError):
+            # The header also allows an HTTP date. Rare from these APIs, and
+            # not worth a parser: fall through to the countdown headers.
+            pass
+
+    for header in ('x-ratelimit-reset-requests', 'x-ratelimit-reset-tokens'):
+        seconds = parse_duration(lookup.get(header))
+        if seconds:
+            return seconds
+
+    found = re.search(r'try again in\s+([0-9hms.]+)', str(body or ''), re.IGNORECASE)
+    if found:
+        # The sentence ends after the duration, and the full stop is inside the
+        # match because `.` is a legal character mid-duration ("4.412s").
+        return parse_duration(found.group(1).rstrip('.'))
+    return None
+
+
+def humanise_wait(seconds):
+    """"in about 29 minutes", for putting in a sentence.
+
+    Rounded up, never down. Told "in 28 minutes" for a 28m48s wait, somebody
+    comes back early, is refused again, and now distrusts the number as well as
+    the assistant.
+    """
+    if seconds is None:
+        return ''
+    if seconds <= 5:
+        return 'in a few seconds'
+    if seconds < 90:
+        return f'in about {int(math.ceil(seconds / 5.0) * 5)} seconds'
+    minutes = int(math.ceil(seconds / 60.0))
+    if minutes < 60:
+        return f'in about {minutes} minute{"s" if minutes != 1 else ""}'
+    hours = int(math.ceil(minutes / 60.0))
+    return f'in about {hours} hour{"s" if hours != 1 else ""}'

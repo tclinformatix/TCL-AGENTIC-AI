@@ -41,6 +41,7 @@ from authentication.permissions import (
 
 from agent.tools.confirmed import execute_confirmed
 
+from . import throttling
 from .models import Attachment, Conversation, Message, PendingInteraction
 from .serializers import (
     AttachmentSerializer,
@@ -272,6 +273,22 @@ class ConversationStreamView(View):
             return JsonResponse(
                 {'error': 'You do not have access to Nexora AI.'}, status=403
             )
+
+        # Applied here for the same reason the access check above is: this is
+        # a plain async view, so nothing applies it for us. It is also the view
+        # the browser uses, which made `nexora_ai_chat` a ceiling on the
+        # scripted path nobody calls and no ceiling at all on the real one.
+        allowed, retry_after = await sync_to_async(throttling.check)(user.id)
+        if not allowed:
+            response = JsonResponse(
+                {'error': (f'You are sending messages faster than the assistant '
+                           f'can answer them. Please try again in '
+                           f'{retry_after} seconds.'),
+                 'retry_after': retry_after},
+                status=429,
+            )
+            response['Retry-After'] = str(retry_after)
+            return response
 
         try:
             payload = json.loads(request.body.decode('utf-8') or '{}')

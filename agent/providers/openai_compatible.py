@@ -22,13 +22,15 @@ in the 400. So this reads the refusal and adapts, once per model, and the
 second attempt is the one that runs. Discovery costs one request per quirk per
 process, and only on a backend that has the quirk.
 """
+import asyncio
 import json
 import logging
 
 import httpx
 
 from .base import (LLMProvider, ProviderError, StreamChunk, Usage,
-                   normalise_messages, normalise_tools)
+                   humanise_wait, normalise_messages, normalise_tools,
+                   retry_after_seconds)
 
 logger = logging.getLogger('nexora_ai.agent')
 
@@ -44,6 +46,18 @@ _DIALECT = {}
 #: that works. It exists to make a misread refusal terminate, not to retry a
 #: genuine failure.
 _MAX_ADAPTATIONS = 5
+
+#: A 429 whose countdown is no longer than this is waited out here rather than
+#: handed to the user. Hosted limits are often per-minute, and a cap that
+#: refills in two seconds is not something worth telling somebody about --
+#: they would spend longer reading the apology than the wait. Anything longer
+#: is theirs to know about, because it changes what they do next.
+_ABSORB_WAIT = 4.0
+
+#: How many short waits one call may sit through. Bounded because the caller is
+#: a person watching a cursor: better a clear "try again shortly" than a reply
+#: that silently takes half a minute to start.
+_MAX_RATE_LIMIT_WAITS = 2
 
 
 class OpenAICompatibleProvider(LLMProvider):
@@ -146,7 +160,8 @@ class OpenAICompatibleProvider(LLMProvider):
             read=self.request_timeout, write=self.connect_timeout,
         )
 
-        for _ in range(_MAX_ADAPTATIONS):
+        waits = 0
+        for _ in range(_MAX_ADAPTATIONS + _MAX_RATE_LIMIT_WAITS):
             payload = self._payload(messages, tools, options)
             try:
                 async with httpx.AsyncClient(timeout=timeout) as client:
@@ -169,20 +184,35 @@ class OpenAICompatibleProvider(LLMProvider):
                                 "Model server %s returned %s for %s: %.500s",
                                 self.base_url, response.status_code, self.model, body,
                             )
-                            # 429 is rate limiting: worth retrying, unlike the
-                            # rest of the 4xx range -- and worth saying, because
-                            # it is the one 4xx the person reading the reply can
-                            # do something about. A hosted free tier can be as
-                            # low as 50 requests a day, which one afternoon of
-                            # testing spends, and "the model server returned
-                            # 429" sends somebody looking for a bug instead.
+                            if response.status_code == 429:
+                                # Rate limiting: the one 4xx the person reading
+                                # the reply can do something about, so it is
+                                # answered with a time rather than a shrug. A
+                                # hosted free tier can be 50 requests a *day*,
+                                # which one afternoon of testing spends.
+                                wait = retry_after_seconds(response.headers, body)
+                                if (wait is not None and wait <= _ABSORB_WAIT
+                                        and waits < _MAX_RATE_LIMIT_WAITS):
+                                    # Short enough to sit out. Nothing has been
+                                    # yielded, so this is invisible to the
+                                    # caller -- and a per-minute cap that
+                                    # refills in two seconds is not news.
+                                    waits += 1
+                                    logger.info(
+                                        "Rate limited by %s for %.1fs; waiting",
+                                        self.base_url, wait,
+                                    )
+                                    await asyncio.sleep(wait)
+                                    continue
+                                raise ProviderError(
+                                    _rate_limited(wait),
+                                    retryable=True,
+                                    status_code=429,
+                                    retry_after=wait,
+                                )
                             raise ProviderError(
-                                "The assistant has hit its limit with the model "
-                                "provider. Please try again shortly."
-                                if response.status_code == 429 else
                                 f"The model server returned {response.status_code}",
-                                retryable=response.status_code >= 500
-                                or response.status_code == 429,
+                                retryable=response.status_code >= 500,
                                 status_code=response.status_code,
                             )
                         async for chunk in self._read(response):
@@ -283,3 +313,17 @@ class OpenAICompatibleProvider(LLMProvider):
         except Exception as exc:
             return {'ok': False, 'provider': self.name, 'error': str(exc)}
         return {'ok': True, 'provider': self.name, 'model': self.model}
+
+
+def _rate_limited(wait):
+    """What to tell somebody who has run into the provider's ceiling.
+
+    Names the wait when it is known. "Try again later" is not something a
+    person can act on: later is thirty seconds on a per-minute cap and most of
+    a day on a daily one, and the two call for completely different decisions.
+    """
+    when = humanise_wait(wait)
+    if when:
+        return f"The assistant has reached its usage limit. Please try again {when}."
+    return ("The assistant has reached its usage limit with the model provider. "
+            "Please try again shortly.")

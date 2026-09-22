@@ -258,6 +258,22 @@ a JSON **string** and to Ollama as an object, and a `role: tool` turn needs a
 round *after* a tool returns, so neither is visible until the assistant does
 something useful.
 
+**Rate limits are answered with a time, not a shrug.** Two ceilings sit in
+front of the assistant and they are wildly different lengths: this service's
+own per-person send rate (`THROTTLE_CHAT`, default 30/min) clears in seconds,
+while the provider's quota can be most of a day — a hosted free tier is 50
+requests. Both refuse with `Retry-After` and a `retry_after` in the body, the
+SSE `error` event carries it, and the panel counts down and shuts the composer
+until it passes. A 429 whose countdown is under about four seconds is waited
+out inside the provider instead, since a per-minute cap that refills in two
+seconds is not worth telling anybody about.
+
+The per-person ceiling lives in `conversations/throttling.py` rather than in
+DRF, because `ConversationStreamView` is a plain async Django view — it has to
+be, for SSE under ASGI — and DRF's throttle classes never ran on it. The rate
+was therefore applied to the scripted endpoint nobody calls and not to the
+streaming one everybody does. Both now read the same `nexora_ai_chat` rate.
+
 **Adding one** — subclass `LLMProvider`, implement `stream_chat` and `health`,
 call `register_provider`. Nothing else changes.
 

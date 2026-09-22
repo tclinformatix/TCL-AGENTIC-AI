@@ -248,6 +248,66 @@ class StreamingTests(TransactionTestCase):
 
         return asyncio.run(run())
 
+    def test_a_throttled_send_is_refused_with_a_time(self):
+        """The ceiling on the view the browser actually uses.
+
+        `ConversationStreamView` is a plain async Django view -- it has to be,
+        for SSE under ASGI -- so DRF's throttle classes never ran on it, and
+        the configured chat rate applied only to the scripted endpoint nobody
+        calls. A single tab in a retry loop could spend a hosted quota that a
+        colleague then finds missing.
+
+        The refusal has to carry *when*: the two ceilings in front of the
+        assistant clear in seconds and in hours respectively, and "try again
+        later" does not tell those apart.
+        """
+        from django.core.cache import cache
+        from django.test import override_settings
+
+        cache.clear()
+        self.addCleanup(cache.clear)
+
+        rates = {'DEFAULT_THROTTLE_RATES': {'nexora_ai_chat': '2/min'}}
+        with override_settings(REST_FRAMEWORK=rates):
+            self.stream()
+            self.stream()
+
+            async def refused():
+                return await self.async_client.post(
+                    self.url, data=json.dumps({'content': 'again'}),
+                    content_type='application/json',
+                    headers={'authorization': 'Bearer test-token'},
+                )
+
+            response = asyncio.run(refused())
+
+        self.assertEqual(response.status_code, 429)
+        body = json.loads(response.content)
+        self.assertGreater(body['retry_after'], 0)
+        self.assertIn('try again in', body['error'])
+        # The standard header too, so a client that knows nothing about this
+        # service's response shape still backs off correctly.
+        self.assertEqual(response['Retry-After'], str(body['retry_after']))
+
+    def test_an_unthrottled_send_is_not_charged_for_a_refusal(self):
+        """Refusing somebody must not also count against them, or a client
+        that retries holds its own window full and locks itself out."""
+        from django.core.cache import cache
+        from django.test import override_settings
+
+        cache.clear()
+        self.addCleanup(cache.clear)
+
+        with override_settings(
+            REST_FRAMEWORK={'DEFAULT_THROTTLE_RATES': {'nexora_ai_chat': '1/min'}}
+        ):
+            self.stream()
+            from conversations import throttling
+            first = throttling.check(MY_ID)[1]
+            throttling.check(MY_ID)
+            throttling.check(MY_ID)
+            self.assertLessEqual(throttling.check(MY_ID)[1], first)
+
     def test_response_is_an_event_stream(self):
         response, _ = self.stream()
         self.assertEqual(response['Content-Type'], 'text/event-stream')

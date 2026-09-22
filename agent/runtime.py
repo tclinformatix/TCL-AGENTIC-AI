@@ -106,6 +106,10 @@ class AgentRuntime:
             yield {'event': 'error', 'data': {
                 'message': exc.message,
                 'retryable': exc.retryable,
+                # Seconds until it is worth trying again, when the backend
+                # said. The sentence already names it; this is for the panel,
+                # which can count down rather than making somebody guess.
+                'retry_after': exc.retry_after,
                 'message_id': str(assistant.id),
             }}
             return
