@@ -37,3 +37,7 @@ htmlcov/
 .vscode/
 *.swp
 .DS_Store
+
+# Diagnostic output that quotes real conversation text (replay_turns et al.):
+# local reference only, never committed.
+docs/claude-tasks/*/baselines/

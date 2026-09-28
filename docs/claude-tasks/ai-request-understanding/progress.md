@@ -94,11 +94,37 @@ None added or run yet.
 # Open Questions
 
 - Which HRM path (notification/email) should "send to my manager" use (Phase 7)?
-- What database has real conversation history to run `replay_turns` against for an actual baseline (dev is unmigrated, true_test is empty)?
-- What hosted API credentials / HRM-ERP test tenant should `run_evals` exercise for the 8-sample baseline?
+- `run_evals` tenant/credentials: user asked for suggestions, answered separately below.
+
+# Real baseline (replay_turns)
+
+Ran against `nexora_ai.settings.dev` per user's direction (AI repo: dev has real
+conversation history; HRM/ERP: true_test). 142 turns since 2016 (effectively
+all of history): ok 56%, no_ledger 14%, wrong_tool 7%, invalid_args 6%,
+small_talk 4%, violation 3%, unavailable 2%, routing_miss 2%, unsupported 1%.
+
+**The CSV itself is not committed and not kept in the repo tree** -- its
+`user_text` column quotes real employee names from the dev DB. User confirmed:
+keep such output local-only. Regenerate on demand with:
+
+```
+DJANGO_SETTINGS_MODULE=nexora_ai.settings.dev python manage.py replay_turns \
+  --since-days 3650 --output /path/outside/the/repo/replay.csv
+```
+
+`docs/claude-tasks/*/baselines/` is now gitignored in case a future run lands
+there anyway.
+
+Two real findings, described without names (see `plan.md` for the full note):
+- The architecture doc's own `routing_miss` examples (a by-name leave
+  approval, an email-drafting request) both reproduce in the real data.
+- A gap not in the architecture doc: a bare numeric reply to a create-project
+  card landed `unsupported` twice in one conversation because
+  `agent/runtime.py::_offered_last_turn` continuity didn't carry the write
+  tool forward. Worth checking when Phase 1 wires the interpreter in.
 
 # Next Action
 
 `spec.py` and `periods.py` are not wired into anything yet -- the next piece is `agent/intent/interpreter.py` (the standard/advanced-tier `provider.complete()` call that produces the dict `RequestSpec.from_dict` consumes) and `agent/intent/policy.py` (the ambiguity table). After those, wiring into `loop.py`/`runtime.py` behind `NEXORA_AI_INTERPRETER` is the point where this starts changing real behaviour, so it needs the flag to land in shadow mode first per the non-regression contract.
 
-Phase 0's remaining item (`tests/evals/cases.yaml` + `run_evals --samples 8`) still needs the Open Questions above answered before it can produce a meaningful baseline.
+Phase 0's remaining item (`tests/evals/cases.yaml` + `run_evals --samples 8`) is unblocked on the tenant/credentials question -- see the suggestions given in chat; pick one and it can be built next.
