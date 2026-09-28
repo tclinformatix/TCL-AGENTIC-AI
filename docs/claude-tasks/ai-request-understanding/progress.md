@@ -27,6 +27,7 @@ Findings that shaped the design:
 - [x] Committed the 31 pending AI-repo paths (`9ce90fe`); full suite green (926 tests) beforehand
 - [x] Resolved the 4 HRM merge conflicts, kept production security, layered AI additions on top (`359ccbcd`); security/service-auth tests green (135/136, the 1 failure is pre-existing and unrelated — a stale mock patch path from `PrivateUserData` moving into a submodule)
 - [x] `replay_turns` management command + tests (10 new, all green; full AI suite 936/936 green)
+- [x] `agent/intent/spec.py` (RequestSpec, never raises, drops bad enum/shape) + `agent/intent/periods.py` (deterministic period math, all tiers) — 29 new tests, full suite 965/965 green
 
 # Remaining
 
@@ -98,4 +99,6 @@ None added or run yet.
 
 # Next Action
 
-Phase 0's remaining item is `tests/evals/cases.yaml` + `run_evals --samples 8`, which needs the Open Questions above answered (it hits real HRM/ERP and a real model backend) before it can produce a meaningful baseline. In parallel, Phase 1's `agent/intent/spec.py` (RequestSpec + validator) and `agent/intent/periods.py` (deterministic date resolution) are self-contained and can start without those answers.
+`spec.py` and `periods.py` are not wired into anything yet -- the next piece is `agent/intent/interpreter.py` (the standard/advanced-tier `provider.complete()` call that produces the dict `RequestSpec.from_dict` consumes) and `agent/intent/policy.py` (the ambiguity table). After those, wiring into `loop.py`/`runtime.py` behind `NEXORA_AI_INTERPRETER` is the point where this starts changing real behaviour, so it needs the flag to land in shadow mode first per the non-regression contract.
+
+Phase 0's remaining item (`tests/evals/cases.yaml` + `run_evals --samples 8`) still needs the Open Questions above answered before it can produce a meaningful baseline.

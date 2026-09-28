@@ -11,8 +11,8 @@ Full design: `architecture.md`. Every new behaviour goes behind an `off | shadow
 - [ ] `tests/evals/cases.yaml` + `run_evals --samples 8`; record baseline on gpt-5.6-luna and llama3.2:3b — needs a decision on what HRM/ERP test tenant and hosted API credentials to run live evals against (see Open Questions)
 
 ## Phase 1 — interpretation + work state
-- [ ] `agent/intent/spec.py` RequestSpec + validator
-- [ ] `agent/intent/periods.py` deterministic dates (all tiers)
+- [x] `agent/intent/spec.py` RequestSpec + validator (29 tests incl. `test_periods.py`, all green; full suite 965/965)
+- [x] `agent/intent/periods.py` deterministic dates (all tiers) — kinds: today/yesterday/this|last_week/this|last_month/this|last_quarter/q1-4/this|last_year; comparisons: previous_period, same_period_last_year (leap-day handled)
 - [ ] `agent/intent/interpreter.py` (standard+ only, JSON via provider.complete, fallback to lexical)
 - [ ] `agent/intent/policy.py` ambiguity handling (context / assume / ask / must_resolve_before_write)
 - [ ] `conversations.WorkState` model + migration 0007; `agent/work/state.py::merge`
