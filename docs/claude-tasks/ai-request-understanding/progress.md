@@ -1,6 +1,6 @@
 ---
 task: ai-request-understanding
-status: READY_FOR_IMPLEMENTATION
+status: IN_PROGRESS
 ---
 
 # Objective
@@ -24,6 +24,9 @@ Findings that shaped the design:
 - [x] Codebase exploration (AI repo, HRM dashboard, ERP analytics)
 - [x] Architecture and phased plan
 - [x] Target model decided
+- [x] Committed the 31 pending AI-repo paths (`9ce90fe`); full suite green (926 tests) beforehand
+- [x] Resolved the 4 HRM merge conflicts, kept production security, layered AI additions on top (`359ccbcd`); security/service-auth tests green (135/136, the 1 failure is pre-existing and unrelated — a stale mock patch path from `PrivateUserData` moving into a submodule)
+- [x] `replay_turns` management command + tests (10 new, all green; full AI suite 936/936 green)
 
 # Remaining
 
@@ -59,9 +62,9 @@ None added or run yet.
 
 # Repository State
 
-- AI repo: branch HEAD 5000efa; 31 uncommitted paths (router, loop, links, providers, runtime, ERP tools, budgeting/, ingestion/, rates/, boq_ingest/, migration 0006, new tests). Must be committed before Phase 1.
-- HRM repo: branch farhan_nexora_ai, mid-merge with 4 UU conflicts (see plan.md). Resolve per "production security wins" policy.
-- This handoff dir: `docs/claude-tasks/ai-request-understanding/` (untracked).
+- AI repo: branch farhan_nexora_ai, HEAD `9ce90fe` (was 5000efa) + the `replay_turns` commit on top. Clean working tree modulo new Phase 0/1 work in progress.
+- HRM repo: branch farhan_nexora_ai, merge completed at `359ccbcd`. No more UU conflicts.
+- This handoff dir: `docs/claude-tasks/ai-request-understanding/` (now tracked, committed in `9ce90fe`).
 
 # Decisions
 
@@ -90,8 +93,9 @@ None added or run yet.
 # Open Questions
 
 - Which HRM path (notification/email) should "send to my manager" use (Phase 7)?
-- Commit message/grouping for the in-flight AI changes — ask user.
+- What database has real conversation history to run `replay_turns` against for an actual baseline (dev is unmigrated, true_test is empty)?
+- What hosted API credentials / HRM-ERP test tenant should `run_evals` exercise for the 8-sample baseline?
 
 # Next Action
 
-Ask the user to confirm committing the 31 uncommitted AI-repo paths and resolving the 4 HRM merge conflicts; then implement Phase 0 `replay_turns` command and run it to produce the baseline CSV.
+Phase 0's remaining item is `tests/evals/cases.yaml` + `run_evals --samples 8`, which needs the Open Questions above answered (it hits real HRM/ERP and a real model backend) before it can produce a meaningful baseline. In parallel, Phase 1's `agent/intent/spec.py` (RequestSpec + validator) and `agent/intent/periods.py` (deterministic date resolution) are self-contained and can start without those answers.

@@ -4,10 +4,11 @@ Full design: `architecture.md`. Every new behaviour goes behind an `off | shadow
 
 ## Phase 0 — land and measure
 - [x] Architecture/plan complete
-- [ ] Commit uncommitted AI-repo work (31 paths: router, loop, links, ERP tools, budgeting, ingestion)
-- [ ] Resolve HRM merge conflicts (UU: authentication/utils/service_auth.py, authentication/views.py, manage_permissions/manage_permissions_viewset.py, manage_permissions/matrix_actions.py)
-- [ ] `replay_turns` command: bucket stored turns (routing miss / wrong tool / invalid / unavailable / denied / violation / unsupported) → CSV
-- [ ] `tests/evals/cases.yaml` + `run_evals --samples 8`; record baseline on gpt-5.6-luna and llama3.2:3b
+- [x] Commit uncommitted AI-repo work (31 paths: router, loop, links, ERP tools, budgeting, ingestion) — `9ce90fe`
+- [x] Resolve HRM merge conflicts (UU: authentication/utils/service_auth.py, authentication/views.py, manage_permissions/manage_permissions_viewset.py, manage_permissions/matrix_actions.py) — `359ccbcd`, production security kept, AI additions (access_snapshot, bulk self-check) layered on top
+- [x] `replay_turns` command: bucket stored turns (no_ledger / violation / denied / unavailable / invalid_args / wrong_tool / routing_miss / unsupported / small_talk / ok) → CSV. `system_manager/management/commands/replay_turns.py` + `tests/agent/test_replay_turns.py` (10 tests, green). Smoke-tested against `true_test` (empty DB, ran cleanly). **routing_miss vs unsupported is a lexical heuristic** (scores the message against every registered tool) — treat the pair as "offered nothing" until Phase 2's catalogue exists.
+- [ ] Real baseline CSV: needs a database with actual conversation history (dev is unmigrated per project memory; true_test is empty). Run `manage.py replay_turns --output <path>` against a database that has real turns (staging/prod) once one is reachable.
+- [ ] `tests/evals/cases.yaml` + `run_evals --samples 8`; record baseline on gpt-5.6-luna and llama3.2:3b — needs a decision on what HRM/ERP test tenant and hosted API credentials to run live evals against (see Open Questions)
 
 ## Phase 1 — interpretation + work state
 - [ ] `agent/intent/spec.py` RequestSpec + validator
