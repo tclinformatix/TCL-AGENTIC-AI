@@ -179,6 +179,15 @@ class ToolSpec:
     #: where "ask your HR administrator" is not the right next step.
     denied_hint: str = ''
 
+    #: Does this tool work on a file the user attached?
+    #:
+    #: Routing only. A message carrying a document is never small talk and is
+    #: usually *about* the document however few words came with it, so tools
+    #: that read one are scored up when a file is present -- see
+    #: :mod:`agent.tools.router`. Like ``triggers``, getting it wrong costs
+    #: relevance and never safety.
+    reads_documents: bool = False
+
     def definition(self, verbose=True):
         """The tool as the model sees it.
 

@@ -56,7 +56,57 @@ LEAVE_POLICIES = '/leave-management/leave-policy'
 MY_WORKSPACE = '/dashboards/analytics'
 
 
-def reference(label, template, **values):
+# ---------------------------------------------------------------------------
+# Project management, in ERP. Paths copied from the frontend routes under
+# `src/app/(admin)/project-management/`, named beside each one.
+#
+# **Every detail page needs `company_id`.** These pages read it from the query
+# string (`useSearchParams().get('company_id')`), and a page that arrives
+# without one re-resolves it over the network before it can render -- see
+# `boq-items/[boqHeaderId]/page.jsx`, which does a `router.replace` to put it
+# back. A link that omits it still works and still looks fine, which is exactly
+# why it would never get fixed. So the helpers below take it as an argument
+# rather than an option, and `reference()` drops the link entirely if it is
+# missing -- a missing link is a visible absence, a slow one is not.
+# ---------------------------------------------------------------------------
+
+#: `project/page.jsx`
+PROJECTS = '/project-management/project'
+#: `project/[projectId]/page.jsx`
+PROJECT = '/project-management/project/{code}?company_id={company_id}'
+#: `project-works/page.jsx`
+PROJECT_WORKS = '/project-management/project-works'
+#: `boq-management/page.jsx`
+BOQ_LIST = '/project-management/boq-management'
+#: `boq-management/boq-items/page.jsx`
+BOQ_ITEMS = '/project-management/boq-management/boq-items'
+#: `boq-management/boq-items/[boqHeaderId]/page.jsx` -- one BOQ and its lines.
+BOQ_DETAIL = '/project-management/boq-management/boq-items/{header_id}?company_id={company_id}'
+#: `budget-management/page.jsx`
+BUDGET_LIST = '/project-management/budget-management'
+#: `budget-management/budget-items/page.jsx`
+BUDGET_ITEMS = '/project-management/budget-management/budget-items'
+#: `budget-management/budget-items/[budgetHeaderId]/page.jsx` -- one budget,
+#: its lines, its versions and the analysis tab.
+BUDGET_DETAIL = ('/project-management/budget-management/budget-items/'
+                 '{header_id}?company_id={company_id}')
+
+#: The same two pages, told which import to open on. `?bulk_job=` is read by
+#: `useBulkJobFocus` and opens the page's bulk history modal expanded on that
+#: job.
+#:
+#: These exist because a bulk import is the one write this assistant performs
+#: that **is not finished when it returns**. ERP takes the rows, checks them and
+#: stops at VALIDATED with nothing saved, waiting for a person. Saying so in the
+#: reply left the user holding a sentence -- "they are being checked in ERP" --
+#: with no way to reach the thing being described, and the rows would sit
+#: unconfirmed until they expired. So the job id travels in the redirect and the
+#: page opens on it.
+BOQ_DETAIL_JOB = (BOQ_DETAIL + '&bulk_job={job_id}')
+BUDGET_DETAIL_JOB = (BUDGET_DETAIL + '&bulk_job={job_id}')
+
+
+def reference(label, template, record=False, **values):
     """One link, or ``None`` when it cannot be built.
 
     Returning ``None`` for a missing id rather than rendering
@@ -64,14 +114,35 @@ def reference(label, template, **values):
     function. A link to a record that does not exist is worse than no link: it
     looks authoritative, and the 404 it leads to reads to the user as their
     leave request having vanished.
+
+    ``record=True`` marks a link that points at **one particular record that
+    has just been created**, as opposed to the list page it lives on. Only
+    those are followed automatically after a confirmed write (see
+    :meth:`agent.runtime.AgentRuntime.stream_outcome`); taking somebody to a
+    list they were already looking at is a redirect that reads as a glitch.
+    The distinction is made here rather than in the runtime because this module
+    is the one that knows which template is a detail page -- sniffing the href
+    for a ``{id}`` segment would work until the first route that does not have
+    one.
     """
+    # An empty value is the same failure as a missing one, and it arrives by
+    # the same route: `something.get('id') or ''`. It renders as a URL that
+    # looks plausible -- `?company_id=&bulk_job=` -- and lands on a page that
+    # cannot find what it was sent for. `None` is caught below because
+    # `format` turns it into the four letters; `''` leaves no trace at all, so
+    # it has to be caught here, before substitution.
+    if any(value is None or str(value).strip() == '' for value in values.values()):
+        return None
     try:
         href = template.format(**values) if values else template
     except (KeyError, IndexError):
         return None
     if '{' in href or 'None' in href:
         return None
-    return {'label': label, 'href': href}
+    link = {'label': label, 'href': href}
+    if record:
+        link['record'] = True
+    return link
 
 
 def references(*candidates):
@@ -113,3 +184,65 @@ def balances(label='Employee leave balances'):
 
 def policies(label='Leave types'):
     return reference(label, LEAVE_POLICIES)
+
+
+# ---------------------------------------------------------------------------
+# Project management
+#
+# The three detail helpers here are ``record=True`` and the leave ones above
+# are not, which is a decision rather than an oversight. Applying for leave
+# ends on the page the user was already on and the card beneath the reply is
+# the thing they want next; creating a project or a BOQ ends somewhere they
+# have never been, with nothing on it yet, and being taken there is the
+# difference between "it worked" and "where did it go".
+# ---------------------------------------------------------------------------
+
+def projects(label='Projects'):
+    return reference(label, PROJECTS)
+
+
+def project(code, company_id, label=None):
+    return reference(label or 'Open this project', PROJECT, record=True,
+                     code=code, company_id=company_id)
+
+
+def project_works(label='Project works'):
+    return reference(label, PROJECT_WORKS)
+
+
+def boq_list(label='BOQ management'):
+    return reference(label, BOQ_LIST)
+
+
+def boq_items(label='BOQ items'):
+    return reference(label, BOQ_ITEMS)
+
+
+def boq(header_id, company_id, label='Open this BOQ'):
+    return reference(label, BOQ_DETAIL, record=True,
+                     header_id=header_id, company_id=company_id)
+
+
+def budget_list(label='Budget management'):
+    return reference(label, BUDGET_LIST)
+
+
+def budget_items(label='Budget items'):
+    return reference(label, BUDGET_ITEMS)
+
+
+def budget(header_id, company_id, label='Open this budget'):
+    return reference(label, BUDGET_DETAIL, record=True,
+                     header_id=header_id, company_id=company_id)
+
+
+def boq_job(header_id, company_id, job_id, label='Review the import'):
+    """The BOQ, with the import waiting for confirmation open on it."""
+    return reference(label, BOQ_DETAIL_JOB, record=True, header_id=header_id,
+                     company_id=company_id, job_id=job_id)
+
+
+def budget_job(header_id, company_id, job_id, label='Review the budget lines'):
+    """The budget, with the import waiting for confirmation open on it."""
+    return reference(label, BUDGET_DETAIL_JOB, record=True, header_id=header_id,
+                     company_id=company_id, job_id=job_id)

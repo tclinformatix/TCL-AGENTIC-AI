@@ -94,7 +94,7 @@ class AgentLoop:
         self.budget = budget_for(provider)
 
     async def run(self, history, attachments, profile, recent_tools=(),
-                  message=None):
+                  message=None, offered_last=()):
         """Yield ``{'event': ..., 'data': ...}`` and finish with a TurnResult.
 
         The final item yielded is always ``{'event': 'result', 'data':
@@ -106,6 +106,10 @@ class AgentLoop:
         it only so that a card it raises is attached to the bubble it was raised
         under -- without that link a reopened thread has the right cards in the
         wrong places.
+
+        ``offered_last`` is what the previous assistant turn was offered, which
+        is what keeps the answer to its question reaching the same tool. See
+        `agent/tools/router.py`.
         """
         ledger = TurnLedger()
         access, access_error = await self._load_access()
@@ -113,6 +117,7 @@ class AgentLoop:
         # Accumulated across tool rounds and handed to the runtime at the end,
         # so a reopened thread shows the same cards and links the live one did.
         references, proposals, findings = [], [], []
+        ingest_blocks = []
 
         capabilities = None
         offered = []
@@ -127,6 +132,10 @@ class AgentLoop:
             offered = router.select(
                 capabilities.allowed, message_text, self.budget,
                 recent_names=recent_tools,
+                # A file is part of what was asked, not context around it.
+                has_attachments=bool(attachments),
+                # "250000000" answers a question; it does not start a subject.
+                offered_last=offered_last,
             )
             ledger.offer(offered)
 
@@ -236,6 +245,15 @@ class AgentLoop:
                     'scope': result.scope_note,
                 }}
 
+                # A tool that started a long job says so by putting an id
+                # in its data. Streamed as its own event rather than folded
+                # into `findings`, because it is not a finding -- nothing has
+                # been found yet -- and because the panel has to mount a
+                # component that polls, which a text block cannot do.
+                ingest = ingest_block(result)
+                if ingest:
+                    ingest_blocks.append(ingest)
+
                 if result.references:
                     references.extend(result.references)
 
@@ -284,6 +302,11 @@ class AgentLoop:
         if findings:
             yield {'event': 'findings', 'data': {'items': findings}}
 
+        # After the findings, before the cards: it is the answer arriving, and
+        # whatever card follows is what to do about it.
+        for block in ingest_blocks:
+            yield {'event': 'boq_ingest', 'data': block}
+
         # The card belongs to the same beat as the sentence that introduces it.
         # Emitted from inside the tool loop it arrived *first*, several seconds
         # ahead of the narration, so the panel put a question with buttons on
@@ -306,6 +329,17 @@ class AgentLoop:
             blocks['references'] = deduped
         if findings:
             blocks['findings'] = findings
+        if ingest_blocks:
+            # Stored, not only streamed. A document read takes minutes and
+            # outlives the connection that started it -- closing the panel,
+            # reloading, or coming back after lunch must still show the
+            # progress and then the review table. Streaming it alone meant the
+            # panel emptied on the first reload and the work looked lost.
+            #
+            # One per bubble: the block is a pointer to an extraction row, and
+            # everything about it is polled from the server, so the last one
+            # is as good as the first and a list would only be ambiguous.
+            blocks['boq_ingest'] = ingest_blocks[-1]
 
         yield {'event': 'result', 'data': TurnResult(
             text=gate.emitted,
@@ -462,6 +496,34 @@ class AgentLoop:
             }
             for call in calls
         ])
+
+
+def ingest_block(result):
+    """The document-reading panel a tool asked for, or ``None``.
+
+    Public because `agent.runtime` needs it too: the BOQ reader runs only from
+    a confirmed card, so its result arrives down `stream_outcome` rather than
+    through this loop, and both paths have to put the same block on the bubble.
+
+    Recognised by the shape of the result rather than by tool name, so a second
+    tool that reads a document needs no change here. Only an ``OK`` result
+    counts: a tool that failed to start a job must not put a progress bar on
+    screen that will never move.
+    """
+    if result.status != Status.OK or not isinstance(result.data, dict):
+        return None
+    extraction_id = result.data.get('extraction_id')
+    if not extraction_id:
+        return None
+    block = {'extraction_id': str(extraction_id)}
+    # `boq_header_code` used to be seeded here for the review screen's picker.
+    # The picker no longer asks for a BOQ -- it asks for the *work*, and
+    # creates the BOQ -- so there is nothing for the model to seed, which is
+    # the better answer anyway: by the time somebody looks at the table the
+    # turn that read the document is minutes old.
+    if result.data.get('company_id'):
+        block['company_id'] = str(result.data['company_id'])
+    return block
 
 
 def _unique_references(references):

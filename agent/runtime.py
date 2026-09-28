@@ -39,7 +39,7 @@ from .budget import budget_for
 from .compaction import maybe_compact
 from .context import build_messages, history_limit
 from .grounding import ClaimGate, TurnLedger
-from .loop import AgentLoop, TurnResult
+from .loop import AgentLoop, TurnResult, ingest_block
 from .providers import ChatMessage, ProviderError, StreamChunk, get_provider
 
 logger = logging.getLogger('nexora_ai.agent')
@@ -76,6 +76,7 @@ class AgentRuntime:
         attachments = await self._load_attachments(user_message)
         profile = await self._load_profile()
         recent_tools = await self._recent_tools()
+        offered_last = await self._offered_last_turn()
 
         loop = AgentLoop(
             provider=self.provider,
@@ -90,7 +91,8 @@ class AgentRuntime:
 
         try:
             async for event in loop.run(history, attachments, profile, recent_tools,
-                                         message=assistant):
+                                         message=assistant,
+                                         offered_last=offered_last):
                 if event['event'] == 'result':
                     result = event['data']
                     continue
@@ -236,11 +238,23 @@ class AgentRuntime:
         if references:
             yield {'event': 'references', 'data': {'items': references}}
 
-        result = TurnResult(
-            text=text,
-            ledger=ledger,
-            blocks={'references': references} if references else {},
-        )
+        blocks = {'references': references} if references else {}
+
+        # A tool that started reading a document, reached from a click.
+        #
+        # This was missing, and the way it failed is worth keeping: reading a
+        # BOQ is the one flow whose tool runs *only* from a confirmed card --
+        # the preview counts the pages and asks, because vision costs money.
+        # So `import_boq_document` never goes through `loop.run`, where the
+        # `boq_ingest` event was emitted, and the extraction ran perfectly in
+        # Celery while the panel showed nothing at all. Four minutes of a blank
+        # reply is indistinguishable from a broken feature.
+        ingest = ingest_block(outcome.result) if outcome.result else None
+        if ingest is not None:
+            blocks['boq_ingest'] = ingest
+            yield {'event': 'boq_ingest', 'data': ingest}
+
+        result = TurnResult(text=text, ledger=ledger, blocks=blocks)
         await self._complete(assistant, result, text, started)
 
         yield {'event': 'done', 'data': {
@@ -249,6 +263,10 @@ class AgentRuntime:
             'usage': None,
             'tools': ledger.tools_used,
         }}
+
+        destination = _navigation(outcome, references)
+        if destination is not None:
+            yield {'event': 'navigate', 'data': destination}
 
     @sync_to_async
     def _store_follow_on(self, interaction, message):
@@ -415,6 +433,41 @@ class AgentRuntime:
         return tuple(names)
 
     @sync_to_async
+    def _offered_last_turn(self):
+        """The last tools that were genuinely on the table, used or not.
+
+        The set that matters when a turn asked a question rather than acting. A
+        write tool asks before it runs, so it is routinely offered and not
+        called -- and the user's answer, "250000000", carries nothing the
+        router can score. Without this the answer to the assistant's own
+        question reaches the model with no tools at all, and the only thing it
+        can do is ask the same question again.
+
+        **The most recent non-empty list, not simply the previous turn's.**
+        That was the first version and it broke on the two-turn case, which is
+        the common one: turn 1 offers `create_project` and asks what "25 crore"
+        is in figures; turn 2 gets `250000000`, is offered nothing, and asks
+        again; turn 3 then inherits turn 2's emptiness and the user is in a
+        loop the assistant started. One barren turn must not sever it.
+
+        The depth is not what bounds this -- `router._is_an_answer` is. A
+        message with a subject of its own gets nothing from these names however
+        recently they were offered.
+        """
+        rows = (
+            Message.objects
+            .filter(conversation=self.conversation, role=Message.Role.ASSISTANT)
+            .exclude(grounding__isnull=True)
+            .order_by('-created_at')
+            .values_list('grounding', flat=True)[:RECENT_TOOL_LOOKBACK]
+        )
+        for record in rows:
+            offered = (record or {}).get('tools_offered') or ()
+            if offered:
+                return tuple(offered)
+        return ()
+
+    @sync_to_async
     def _load_profile(self):
         """Who is asking, from cache if at all possible.
 
@@ -490,6 +543,40 @@ class AgentRuntime:
         assistant.save(update_fields=[
             'content', 'status', 'completed_at', 'latency_ms',
         ])
+
+
+
+def _navigation(outcome, references):
+    """Where to take the user, or ``None`` -- which is the usual answer.
+
+    Three conditions, and dropping any one of them produces a redirect
+    somebody will rightly call a bug:
+
+    * **the write happened.** ``wrote`` is the runtime's only word for that. A
+      declined card, an expired one and a refused write all settle as
+      ``answered`` too, and none of them made a record.
+    * **the flow finished.** A follow-on card means the next question is on
+      screen; navigating away from a question is how a flow gets abandoned
+      halfway.
+    * **there is a record to look at**, not a list -- ``links.reference``
+      marks those, and only the project-management detail pages set it.
+
+    The href is Python-authored and relative, from :mod:`agent.links`, so the
+    frontend rule that model output is never rendered as markup is untouched:
+    what it follows is a structured reference this service built from an id
+    ERP returned.
+    """
+    if not outcome.wrote or outcome.follow_on is not None:
+        return None
+    delay = getattr(settings, 'NEXORA_AI_NAVIGATE_DELAY_MS', 2500)
+    if not delay:
+        return None
+    for link in references:
+        if isinstance(link, dict) and link.get('record') and link.get('href'):
+            return {'href': link['href'],
+                    'label': link.get('label') or 'Open it',
+                    'delay_ms': delay}
+    return None
 
 
 def _chunks(text, size=48):

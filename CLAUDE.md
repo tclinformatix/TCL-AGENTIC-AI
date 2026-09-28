@@ -31,6 +31,10 @@ Layout:
 | `agent/identity.py` | The block telling the model who is asking. |
 | `agent/tools/` | Abilities: `registry` declares, `router` selects, `executor` enforces, `catalog/` implements, `confirmed` runs what a click agreed to. |
 | `agent/interactions.py` | The cards the assistant can put in front of someone. See §3f. |
+| `agent/ingestion/` | Reading a BOQ out of a PDF, Word or Excel file. See §3g. |
+| `agent/budgeting/` | Turning a BOQ line into a costed breakdown. See §3g. |
+| `agent/rates/` | Rates from outside the company. Off unless allowlisted. See §3g. |
+| `boq_ingest/` | The extraction row, its review API, and the Celery job. |
 | `agent/links.py` | Where an answer points. Relative paths, built in Python, never by the model. |
 | `authentication/access_client.py` | One call to HRM for permissions and locations. See §3c. |
 | `system_manager/` | Health endpoints, ops commands. |
@@ -512,6 +516,262 @@ restatement of what the user just said.
 
 ---
 
+## 3g. Reading a document, and budgeting from it
+
+The first abilities in this service that reach **ERP** rather than HRM, and the
+first that spend money per use. Both facts shape the design more than the
+feature does.
+
+### The three pauses
+
+Reading a BOQ out of an attached scan and turning it into budget lines touches
+somebody's contract data, so consent is asked three times and each one is about
+a different thing:
+
+1. **Reading costs money.** An 18-page scan is 18 vision calls. So the preview
+   counts the pages *without* reading them and puts the number on a card. It
+   also says when a scan is involved, because a spreadsheet is free and exact
+   and people will send one if told.
+2. **Reading produces a review, not an import.** Rows land in
+   `boq_ingest.BOQExtraction` and the person sees them, with anything that
+   failed the arithmetic check marked. Nothing is in ERP yet.
+3. **Importing goes through ERP's own bulk engine**, which validates every row
+   against the real BOQ header and unit list and pauses *again* at `VALIDATED`.
+
+The assistant never writes BOQ items. It starts a job that somebody else's
+validated pipeline finishes.
+
+### The arithmetic gate is the reason any of it can be trusted
+
+`agent/ingestion/arithmetic.py`. A BOQ line carries quantity, rate and amount,
+and a model reading a scanned table reads each **separately** — so
+`quantity x rate == amount` is a statement about three independent acts of
+reading. It caught a real one on the first full document: page 13, item
+4.13.08, quantity `89.02` read as `39.02`, which would otherwise have imported
+as a 94,713 line where the contract says 216,072.
+
+Two things about it that look like details and are not:
+
+**The tolerance is derived, not chosen.** Real BOQs print quantities and rates
+rounded and compute amounts from the unrounded values, so an exact check flags
+almost every line. Four real Bill-01 lines miss by 0.001, 22.81, 62.37 and 1.54
+taka. A flat tolerance loose enough for the worst of those waves through a
+misread digit on the smallest, so the budget is computed per row from the
+**printed** decimal places:
+
+    budget = |rate| x ulp(qty)/2 + |qty| x ulp(rate)/2 + ulp(amount)/2
+
+Zero false positives on the real document; a misread rate digit caught by 156x.
+There is deliberately **no tolerance setting** — a knob there would only ever be
+turned to silence a real finding.
+
+**It flags, never repairs.** When `39.396 x 3,595.00` disagrees with the stated
+amount, writing our figure down would replace what a contract says with what we
+think it should say. Both figures are kept and a person decides. For the same
+reason a passing row keeps the *document's* amount: it was computed from
+unrounded inputs we do not have, so it is the more precise of the two.
+
+### What the model is asked for, and what it is not
+
+Reading: **transcribe, never compute.** If the model fills in a missing amount
+instead of leaving it null, the gate above is checking the model's arithmetic
+against itself and always passes. The prohibition is what keeps the check real.
+
+Budgeting: **quantities per unit, never a price.** Knowing that a cubic metre of
+30 MPa concrete takes ~400kg of cement is construction knowledge and a fair
+thing to ask a model for. A rate is not: an invented one looks exactly like one
+from a purchase order. Prices come from this company's own history — preferred
+supplier's last purchase, then any last purchase, then an approved budget — and
+every figure carries its source onto the card. `decompose.normalise` **strips
+any price field the model emits anyway**, because the difference between a rule
+and a request is enforcement.
+
+> Rule 6 of the decomposition prompt was wrong at first and refused to break
+> down a perfectly ordinary RCC item, demanding a mix design. An estimate with
+> its assumptions written down is the product; a refusal is not. It now says to
+> assume standard practice and *state* the assumption in `basis`, and to leave
+> out anything the BOQ pays for separately — reinforcement is almost always its
+> own item, and double-counting it makes a budget look impossible.
+
+### Budgeting, and the three things that only showed up against real data
+
+Every one of these passed unit tests and failed the first time a real BOQ line
+went through, which is the argument for driving the panel rather than trusting
+a green suite.
+
+**An estimator's words are not a store's words.** The model names materials the
+way a BOQ does -- "Cement OPC 42.5N", "Coarse sand FM 2.5", "20mm stone chips"
+-- and a catalogue holds "Cement", "Sand", "Stone". A substring search for the
+full phrase matches nothing, so *every* component came back unresolved and a
+budget for ordinary concrete priced none of its materials. `resolve._narrowings`
+now tries the full phrase first, then the phrase without measurements and
+qualifiers, then the head noun. Specific first, so precision is never lost
+where the catalogue really does hold the grade.
+
+**Two components can be one item, and ERP refuses the whole document for it.**
+"Mixing water" and "curing water" both resolve to Water. The budget spec calls
+that a duplicate SKU and rejects *every* row in the document, not the offending
+one -- five good lines lost to two that named one item twice. `merge_by_item`
+adds the coefficients, which is the right answer and not a workaround: the same
+material at the same rate, wanted in two places, is one quantity to buy.
+Unmatched components are never merged, because two unknowns are two unknowns.
+
+**A BOQ line created singly has no budget to put lines in.** The *bulk* import
+path creates a `BOQBudgetingHeader` per row; ERP's single-create endpoint does
+not. So an item added one at a time -- by this assistant or by ERP's own form
+-- dead-ended with "open the BOQ item once", which was untrue as well as
+useless. `build_budget` now creates the header on the way, titled after the BOQ
+item so the budget list stays readable. The user has already agreed to the
+budget by then; the header is an empty container, not a second decision.
+
+**A fourth, found the same way: ERP checks some things only at commit.**
+`planned_quantity` is `decimal_places=3`, and a per-unit coefficient times a
+BOQ quantity keeps both operands' places — `0.84 x 120.5` is `101.22000`, five
+of them. The bulk validator does not look; the serialiser at commit does. So
+the job reported *all rows valid*, the user pressed import, and every row
+failed afterwards — the worst possible place to find out, because by then they
+have been told it was fine. `fit.price_components` quantises to
+`QUANTITY_PLACES` **before** costing, so the figure on the card is the figure
+in the row; costing the unrounded one would put a total on screen that the
+saved budget does not add up to, which is the exact thing `Fact` exists to
+prevent.
+
+Generally: a bulk job reaching `VALIDATED` means it passed the *spec*, not that
+every model constraint behind it will hold. Anything the AI computes and sends
+has to match the field it lands in.
+
+### Web rates: off by default, and the quote is checked in Python
+
+`agent/rates/web.py` is position four in the pricing ladder, between "an
+approved budget" and "ask the user", and `NEXORA_AI_RATE_SOURCES` is **empty by
+default** — an empty allowlist means no request is ever made. Two reasons, and
+the second is the one that would bite:
+
+1. Everything above works without it. A half-built crawler returning a
+   confident wrong number is worse than a blank that prompts a question, and a
+   wrong rate in a tender is the specific harm this feature is arranged to
+   avoid.
+2. An assistant that will fetch any URL a model produces is an SSRF surface
+   pointed at the inside of this mesh network. **The model never sees a URL.**
+   The operator writes the template, only the material name is substituted in,
+   and a source that is not https with a hostname is dropped rather than
+   half-honoured.
+
+This is the one place a model is shown a price at all, so the framing makes
+inventing one as hard as the format allows: it gets one page's text and must
+copy a figure out with the sentence it came from. **That sentence is checked
+against the fetched page in Python, character for character** — a paraphrase, a
+hallucinated table row, or a figure recalled from training all fail the same
+substring check. That verification is why the prompt can be short: a rule the
+model can ignore is worth less than a check it cannot get past.
+
+Every web figure carries its source label, URL and fetch date onto the card
+**as a warning, not a `Fact`**. `Fact` is for numbers this service computed or
+read from the company's own records; a stranger's price list must not look like
+your own purchase history at a glance. Results and misses are both cached, so a
+forty-component budget does not make forty requests on every rebuild.
+
+### Rasterisation: 150 dpi, and higher buys nothing
+
+OpenAI's high-detail path resamples the shortest side to 768px before tiling.
+A landscape A4 at 200dpi and at 150dpi arrive at the model as the identical
+1090x768 image; 200 just uploads 45% more bytes. Below ~96dpi the shortest side
+drops under 768 and detail is genuinely lost. **To read a page more finely,
+split the page** — that doubles the resolution the model receives, which
+raising dpi cannot.
+
+### Everything is resumable, because everything is billable
+
+`pages_done` is committed after each page. A worker restart, a deploy, or a
+rate limit that outlasts its retries resumes at the next page. A `ProviderError`
+**stops** the run rather than skipping the page — a rate limit is about the
+service, not the page, and carrying on would burn the rest of the document
+against the same wall.
+
+### A project is named however the person says it
+
+`Project`'s primary key is a generated string (`CE2E-369-11`) and nobody says
+that out loud. Every tool taking a project accepts a name, a short name or a
+code and resolves it through ERP's own search (`erp/_find.py`), which matches
+all three at once. Several matches **asks** rather than picking the first: a
+work added to the wrong project is not noticed until a BOQ is built on it.
+
+> **`fetch-project-works` reads the parameter as `project`, not
+> `project_code`** (`project_work/views.py:67`), and ignores anything else
+> without complaining. Sending the wrong name does not error -- it returns
+> *every work in the company*. Found live as "203 works under Claude E2E Test
+> Bridge", listing four other projects' works, formatted perfectly. The BOQ
+> endpoints beside it really do take `project_code`, which is how it was
+> missed. `test_the_works_call_names_the_parameter_erp_actually_reads` pins it.
+
+### The reader runs from a click, so its panel has two emission paths
+
+`import_boq_document` is the one tool that runs **only** from a confirmed card
+-- the preview counts the pages and asks first, because vision costs money per
+page. So it never goes through `AgentLoop.run`, where the `boq_ingest` event
+was originally emitted, and the first live run extracted 23 line items in
+Celery while the panel showed nothing at all. Four minutes of a blank reply is
+indistinguishable from a broken feature. `runtime.stream_outcome` emits it too
+now, and both paths **store** the block on the message: a read outlives the
+connection that started it, and closing the panel or reloading must not lose
+the review table.
+
+### The review screen asks for the **work**, not the BOQ
+
+A BOQ is `unique_together ['project', 'project_work']` — one per work. So the
+work a person picks settles the BOQ completely: either that work already has
+one and the rows join it, or it has none and one is created on the way.
+
+The picker used to ask for an existing BOQ, and that was the wrong question in
+the most common case. **Importing a BOQ document is the act that creates the
+BOQ.** Somebody who has just been shown 70 line items read out of their
+contract does not have a BOQ to put them in yet — so the list was empty for
+exactly the project they meant, and the panel's answer was to tell them to go
+and create one first, by hand, before coming back.
+
+Which gives the rule for this whole domain, and it is worth saying plainly
+because the two screens read as similar and ask opposite questions:
+
+* **a BOQ is attached to a work** → importing a BOQ asks for the *work*;
+* **a budget is attached to a BOQ line** → budgeting asks for the *BOQ*.
+
+The server resolves the work to its BOQ or creates one
+(`BOQExtractionCommitView._header_for`). The browser never names a BOQ, same
+rule as everywhere else here: a code from a review screen could point at
+another project's BOQ, and the rows would land there.
+
+Three states, all said on screen before the button is pressed, because "Import
+70 line item(s)" does not say whether a BOQ is about to be made: joins
+`BOQH-…`; no BOQ yet so one will be created (with a title field, prefilled from
+the work); or the work's BOQ is closed, which is refused here by name rather
+than as 70 identical per-row errors from ERP.
+
+### Which BOQ the rows go into is asked on the review screen, not in the chat
+
+By the time 63 extracted rows are on screen, the turn that read the document is
+minutes old. A model recalling a BOQ code across that gap is a model inventing
+one, so the picker on the review panel loads ERP's own list
+(`boq-extractions/<pk>/targets/`) and the person chooses.
+
+The **company is never asked of the browser.** It is resolved from the card the
+user confirmed when the read started and stored on `BOQExtraction.company_id`;
+commit uses that and ignores anything sent. On the ERP side a company id *is*
+the scope check, so accepting one from a review screen would let somebody
+import into a company by typing its id rather than by holding it.
+
+A closed BOQ stays on the list, disabled, with the reason. Hiding it leaves
+somebody hunting for a BOQ they know exists.
+
+### Measured, on the real document
+
+`BOQ (1).pdf`, 18 pages: 229 seconds, 18 vision calls, ~$0.30, 63 line items,
+58 verified clean, one misread caught, three dashed lines correctly kept as
+null rather than zero. Any change to either prompt should be re-measured the
+same way — see §3e's note about `llama3.2:3b` and the two "improvements" that
+measured worse.
+
+---
+
 ## 4. Conversation storage
 
 Long-lived sessions without unbounded growth in the database or the prompt:
@@ -647,6 +907,172 @@ Non-obvious details already handled, do not remove:
 - The browser cannot use `EventSource` (GET only, no custom headers), so it
   POSTs with `fetch` and parses frames itself.
 
+### The answer to the assistant's own question must reach a tool
+
+Two things had to change before a write flow could survive being asked about,
+and both were found in the panel rather than in a test.
+
+**Routing.** `create_project` was offered, the model correctly asked what "25
+crore" was in figures, and the reply `250000000` matched no trigger, no phrase
+and no tool name -- so the next turn was offered **nothing** and the model
+could only ask again. The user was in a loop the assistant had started.
+`recent_names` could not help: that is tools which *ran*, and a write tool's
+whole design is to ask before it runs. So the router also takes
+``offered_last`` -- the most recent non-empty offered list, not simply the
+previous turn's, because one barren turn otherwise severs the chain -- and
+applies it only to a message that reads as an answer (`_is_an_answer`: a single
+unspaced token, or two content words or fewer). A message with a subject of its
+own gets nothing from it.
+
+**The prompt.** Rule 2 ("never say you have done something") made the model so
+cautious it would not call a write tool at all, asking "shall I create this?"
+in prose instead -- which the card was about to ask anyway, with real options.
+Rule 2b says plainly that calling a changing tool changes nothing, it shows a
+card. Measured on `gpt-5.6-luna`, 5 asks x 4 samples: **6/20 called the tool
+without it, 15/20 with**. (The remaining misses are `create_boq_header` calling
+`find_project` first to check the project exists, which is correct at a tier
+allowing six rounds, not a failure.)
+
+### `navigate` — following a record after a confirmed write
+
+Emitted by `runtime.stream_outcome` **after** `done`, so the reply and its
+reference chip are on screen before the page moves. Three conditions, and
+dropping any one produces a redirect somebody will rightly call a bug:
+
+1. `outcome.wrote` — a declined card, an expiry and a refused write all settle
+   as `answered` too, and none of them made a record;
+2. no follow-on card — navigating away from a question is how a flow gets
+   abandoned half-done;
+3. a reference marked `record=True`. That mark is set in `agent/links.py`,
+   which is the module that knows which template is a detail page; only the
+   project-management detail links carry it. Leave links deliberately do not —
+   applying for leave ends on the page the user was already on.
+
+The href is Python-authored and relative, so the frontend rule that model
+output is never rendered as markup is untouched. The browser still refuses
+anything that is not a same-origin path, because "server-authored" is a
+property of today's code and `router.push` to an absolute URL is an open
+redirect.
+
+Below the 1440px dock breakpoint the panel *overlays* the app, so the frontend
+closes it before pushing — arriving at the new page behind the panel looks
+exactly like nothing having happened. `NEXORA_AI_NAVIGATE_DELAY_MS=0` turns the
+whole thing off; the link is still shown.
+
+### An import does not end when the job does
+
+Sixty-seven BOQ lines go in and eighteen come back saying `Unit "Sqm" was not
+found for this company`. The company holds that unit — spelled `Sq.m`. Nothing
+is wrong with the data except a full stop, and the cycle **ended there**: the
+only route forward was to fix the source spreadsheet, which for rows read out
+of a scanned PDF does not exist, and upload the whole document again,
+re-importing or re-rejecting the forty-nine rows that were fine.
+
+Three ways out now, and they are three because the corrections are three
+different kinds of thing.
+
+**1. Before it is sent — the review panel's flagged rows are editable.** The
+arithmetic gate flags a row because `qty x rate` does not match the stated
+amount, and in practice the commonest cause is the reader missing a digit in a
+scan: the row is right in the contract and wrong only here. `CommitSerializer`
+always accepted edited rows and re-ran the gate over them; what was missing was
+anywhere to type. Editing answers the gate, it does not bypass it — a corrected
+figure that still does not add up is still flagged.
+
+**2. After ERP rejects it — `bulk/{pk}/fix`.** GET returns the rejected rows
+with the spec's own column schema (from `templates_engine.json_builder`, reused
+so a spec that gains a column gains it here) and the reference lists that back
+the Excel template's dropdowns. That is what turns `Sqm was not found` from a
+complaint into a list of the units that exist. The rows carry their **raw**
+values, never the validator's normalisation: somebody correcting an OCR misread
+has to see the misread. POST starts a **new job** inheriting the original's
+spec, company and params *from the server* — correcting a row is not choosing a
+different BOQ to put it in — linked by `retry_of` so the two read as one
+attempt. The original is never rewritten; it is the record of what was actually
+tried.
+
+`apply to all` matters more than it looks: eighteen rows rejected for `Sqm` is
+one decision, and a panel that asks for it eighteen times is technically a way
+forward and practically still a wall.
+
+**3. In the conversation — `fix_rejected_rows`.** For the corrections where the
+right answer is already in ERP and the only work is recognising it. `_squash`
+reduces both sides to letters and digits, so `Sqm` and `Sq.m` are one value.
+
+What it will not do is guess. A value matching nothing is left for a person and
+named. A value matching **several** entries — and real catalogues do hold both
+`Sq.m` and `Sq. m` — becomes a `FORM` field offering exactly those candidates,
+because which spelling a company uses is what the person knows and neither this
+module nor the model does. That one change took a real import from "2 of 18 can
+be fixed" to 15. Substring matching is banned outright: `m` is inside `mm`, `MT`
+and `Meter of Weld`, and a line measured in the wrong one is a mistake no total
+reveals.
+
+Its `job` argument is validated as a UUID, because asked which import to fix the
+model has answered with the **attached file's name**. A non-id is dropped and
+the newest rejected job used, which is what "my last import" meant.
+
+All three end where the corrections are being checked: `?bulk_job=` on the
+detail page, modal open on that job. See below.
+
+### A bulk import is not finished when the tool returns
+
+Every other write here is over by the time the tool answers. A bulk import is
+not: ERP takes the rows, checks them, and stops at `VALIDATED` with **nothing
+saved**, waiting for a person.
+
+The first version said so and stopped there — *"the 3 budget lines were sent to
+the ERP, they're being checked there before anything is saved"* — and left the
+user on whatever page they were on. That sentence describes a place, and there
+was no way to get to it. Rows sat unconfirmed until they expired.
+
+So the destination is the **job**, not the record:
+
+* `links.boq_job` / `links.budget_job` build the detail page's URL with
+  `?bulk_job=<id>`, marked `record=True` so `_navigation` follows it;
+* on the other side `useBulkJobFocus` reads that parameter and opens the page's
+  bulk history modal expanded on that job, which is where the rows, their
+  reasons and the confirm button are;
+* closing the modal strips the parameter, so the back button does not walk into
+  a modal that reopens.
+
+Not the BOQ or the budget itself: at that moment it still has nothing on it,
+and sending somebody to an empty page to wait reads as the import having
+failed.
+
+The BOQ ingestion panel does the same thing from its own HTTP response rather
+than from the stream, through `goTo` on the AI context — one same-origin guard,
+not two. It used to leave a link instead, on the reasoning that a second review
+belongs on ERP's own screen. That reasoning was right and was exactly the
+problem: the review belongs there, so take them there.
+
+**The user arrives before ERP has finished.** The redirect fires the moment ERP
+accepts the rows, which is a second or two before it has checked them, so the
+modal polls (`WORKING` statuses only, 2 s) and remounts the row panel on status
+change. Without that the landing state is a job marked "Queued", an empty
+panel, and no reason to think refreshing would help.
+
+### `rows()` is the only place that knows ERP's response shapes
+
+Five of them, and the fifth is a named key holding a **paged envelope** rather
+than a list — `{"project_works": {"count": 3, "next": null, "results": […]}}`,
+which is what `MetadataBuilder.add_queryset` produces and therefore what every
+`.../utils/` endpoint answers in.
+
+That case was missing from `rows()` and hand-unwrapped in
+`erp/create.py::_options` instead, which is precisely what let it stay missing:
+every caller that went through `_options` worked, and the first one that did
+not — the BOQ review screen's work list — read a perfectly good list of three
+works as *unreadable*. An empty `results` is also a real answer and must not
+fall through to `data` and come back as `None`; the two produce opposite
+sentences, and `tests/agent/test_erp_tools.py` pins all five shapes.
+
+### `reference()` refuses an empty value, not just a missing one
+
+Both arrive by the same route — `answer.get('id') or ''` — and an empty one is
+worse, because `None` renders as the four visible letters and `''` leaves no
+trace: `?company_id=&bulk_job=` looks like a URL and lands nowhere.
+
 ---
 
 ## 6. LLM providers
@@ -681,6 +1107,36 @@ markup falls back to an overlay with a scrim.
 > Making it dock on smaller laptops is a job for the dashboard widgets — they
 > would need to respond to their container rather than the window — not for this
 > panel. Do not just lower the breakpoint.
+
+**The width is draggable**, and that is why `--nexora-ai-width` is a CSS
+variable rather than React state: it is already the single source of both the
+panel's width and the margin the topbar and `.page-content` give up, so
+`useNexoraAiWidth` sets that one property and the app reflows by the same rule
+it uses at the fixed sizes. The page content is not inside the panel's
+component tree, so there is nothing to pass a number down to anyway.
+
+320/400 is the right *default* and the wrong ceiling. The cards the assistant
+puts in the transcript are tables — a BOQ line has a reference, an item, a
+quantity, a unit, a rate and a page — and none of that fits in 320px at a
+readable size. The floor is 300px (below it the composer's own buttons
+collide); the ceiling leaves the app 640 + 260, which is deliberately the
+*usable* floor and not the comfortable 860 above: somebody dragging the panel
+wider has looked at both halves and decided which one they are reading, and a
+drag is reversible in a way a broken layout is not.
+
+While dragging, `body.nexora-ai-resizing` kills the transitions on the panel,
+the topbar and the content — all three animate their width or margin, which is
+right when the panel slides in and reads as lag when it should be tracking a
+cursor. The handle is a `role="separator"` with arrow keys and Home, so the
+width is reachable without a pointer, and it is hidden below 576px where the
+panel is the whole screen and there is nothing to drag it away from.
+
+A turn carrying a table or a form drops the bubble's 82% measure
+(`.nexora-ai-bubble-wrap.has-panel`). 82% is a measure for *prose* — a reply
+running edge to edge reads as a wall — and giving 18% of a panel somebody has
+just dragged wider back to whitespace is exactly the width they dragged it
+for. The reply text above the panel keeps its measure, so the transcript still
+reads as a conversation.
 
 Model output is rendered as **text** in a `pre-wrap` block, never as markup. It
 is untrusted input.

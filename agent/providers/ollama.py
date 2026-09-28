@@ -16,7 +16,7 @@ import logging
 import httpx
 
 from .base import (LLMProvider, ProviderError, StreamChunk, Usage,
-                   normalise_messages, normalise_tools)
+                   flatten_to_text, normalise_messages, normalise_tools)
 
 logger = logging.getLogger('nexora_ai.agent')
 
@@ -28,7 +28,7 @@ class OllamaProvider(LLMProvider):
     async def stream_chat(self, messages, tools=None, **options):
         payload = {
             'model': self.model,
-            'messages': normalise_messages(messages),
+            'messages': flatten_to_text(normalise_messages(messages)),
             'stream': True,
             'options': {
                 'temperature': options.get('temperature', self.temperature),

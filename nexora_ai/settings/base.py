@@ -72,6 +72,7 @@ INSTALLED_APPS = [
     'service_gateway',
     'conversations',
     'agent',
+    'boq_ingest',
     'system_manager',
 ]
 
@@ -396,6 +397,86 @@ CONVERSATION_SUMMARY_MAX_CHARS = _as_int(
 # they can run on a smaller, cheaper model than the one answering. Falls back
 # to LLM_MODEL when unset.
 LLM_UTILITY_MODEL = os.environ.get('LLM_UTILITY_MODEL') or LLM_MODEL
+
+# =============================================================================
+# DOCUMENT INGESTION
+# =============================================================================
+# Reading a BOQ out of a PDF is a different job from answering a chat message,
+# and it wants different numbers. Kept apart rather than reusing the chat
+# settings, because every one of these would be the wrong value for a reply.
+
+# A scanned BOQ is images, so extraction runs on a vision-capable model.
+# Defaults to LLM_MODEL, which is correct when that is already one.
+LLM_VISION_MODEL = os.environ.get('LLM_VISION_MODEL') or LLM_MODEL
+
+# LLM_MAX_TOKENS is 1024 -- roughly ten BOQ rows of JSON. A page of the sample
+# BOQ is forty. Truncated JSON is not a short answer, it is an unparseable one,
+# and the page has already been paid for by the time it is discovered.
+LLM_EXTRACTION_MAX_TOKENS = _as_int(os.environ.get('LLM_EXTRACTION_MAX_TOKENS'), 8192)
+
+# Extraction is deliberately not a burst. The hosted backend rate-limits, and
+# `openai_compatible` absorbs a 429 for at most a few seconds before giving up
+# -- so a forty-page document fired off at once fails most of itself. Pages are
+# independent, so concurrency is free correctness-wise; this is purely how hard
+# the far side is pushed.
+NEXORA_AI_INGEST_CONCURRENCY = _as_int(os.environ.get('NEXORA_AI_INGEST_CONCURRENCY'), 3)
+
+# A ceiling on pages per document, and it is a spend control as much as a
+# memory one: every page is a vision call against a metered key. A document
+# over this is refused with its page count, not silently truncated -- half a
+# BOQ imported as though it were the whole one is the worst outcome available.
+NEXORA_AI_MAX_INGEST_PAGES = _as_int(os.environ.get('NEXORA_AI_MAX_INGEST_PAGES'), 60)
+
+# Below this many characters, a PDF page is taken to be a scan and goes to the
+# vision model. Chosen above the stray page number / header a scanner's text
+# layer sometimes carries, and well below any real page of BOQ text.
+NEXORA_AI_SCANNED_PAGE_CHARS = _as_int(os.environ.get('NEXORA_AI_SCANNED_PAGE_CHARS'), 200)
+
+# Rasterisation density for scanned pages, and 150 is not a quality compromise
+# -- it is the point past which quality stops being bought.
+#
+# OpenAI's high-detail path resamples an image so its *shortest side* is 768px
+# before tiling it. A landscape A4 at 200dpi is 2322x1636 and arrives at the
+# model as 1090x768; at 150dpi it is 1742x1227 and arrives as exactly the same
+# 1090x768. The model sees an identical picture and the upload is 45% smaller.
+#
+# The floor is what matters: below ~96dpi the shortest side drops under 768,
+# nothing is resampled up, and detail is genuinely lost. Do not tune this down
+# to save money -- it does not, past this point. If a page needs to be read
+# more finely, split the page; that doubles the resolution the model actually
+# receives, which lowering dpi cannot.
+NEXORA_AI_INGEST_DPI = _as_int(os.environ.get('NEXORA_AI_INGEST_DPI'), 150)
+
+# There is deliberately no arithmetic-tolerance setting here. How far a BOQ
+# line may legitimately miss its own stated amount is not an operator's
+# judgement call -- it follows from how many decimal places the document itself
+# printed, and `agent/ingestion/arithmetic.py` computes it per row from that.
+# A knob here would only ever be turned to silence a real finding.
+
+# --- Rates from the open web -------------------------------------------------
+# An allowlist, and an EMPTY one turns the feature off entirely. Each entry is
+# `Label|https://host/search?q={query}` -- the operator owns the URL, the model
+# never sees one, and only the material name is substituted in. An assistant
+# that will fetch any URL a model produces is an SSRF surface pointed at the
+# inside of this mesh network, so this is deliberately not a blocklist and
+# deliberately not on by default.
+#
+# Everything else in budgeting works without it: a component with no rate
+# becomes a question for the user, which is a better outcome than a confident
+# figure from a page nobody vetted.
+NEXORA_AI_RATE_SOURCES = _as_list(os.getenv('NEXORA_AI_RATE_SOURCES'))
+
+# A published rate does not move hourly, and a budget of forty components must
+# not make forty requests to the same site every time it is rebuilt. Misses are
+# cached too, so a material nobody sells is not looked up again all afternoon.
+NEXORA_AI_RATE_CACHE_TTL = _as_int(os.environ.get('NEXORA_AI_RATE_CACHE_TTL'), 86400)
+
+# How long the reply stays on screen before the browser follows a record the
+# user has just created. Long enough to read one sentence and see the card
+# settle; short enough that it does not feel like the app has hung. Zero turns
+# the redirect off entirely, which is the setting to reach for if a deployment
+# decides it dislikes being moved.
+NEXORA_AI_NAVIGATE_DELAY_MS = _as_int(os.environ.get('NEXORA_AI_NAVIGATE_DELAY_MS'), 2500)
 
 MAX_UPLOAD_BYTES = _as_int(os.environ.get('MAX_UPLOAD_BYTES'), 10 * 1024 * 1024)
 MAX_ATTACHMENTS_PER_MESSAGE = _as_int(os.environ.get('MAX_ATTACHMENTS_PER_MESSAGE'), 5)

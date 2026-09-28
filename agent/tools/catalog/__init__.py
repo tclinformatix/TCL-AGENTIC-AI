@@ -33,7 +33,24 @@ The permission pairs in ``requires`` are HRM's own, copied from the
 are not approximations: if they drift from HRM's decorators, this service starts
 offering tools that the far side then refuses, and the user gets a confusing
 "I can do this" followed by "it did not work".
+
+The pairs in an ERP tool's ``requires`` come from ERP's own
+``@require_hrm_permission`` decorators in the same way -- ``('boq-items',
+'view')``, ``('budget-management', 'create')``. ERP publishes them to HRM with
+``manage.py export_permission_registry``, so they already exist there and no
+reconcile run is needed to add a tool that rides on one.
+
+Importing a module is what makes its tools exist: ``register_tool`` runs at
+import time, and ``agent.apps.AgentConfig.ready`` imports this package at
+process start. **A module left out of the list below is an ability the
+assistant silently does not have** -- no error, no log line, just a tool the
+model is never offered and a user told it cannot be done.
 """
 from . import attendance, leave_approval, leave_hr, leave_self  # noqa: F401
+from .erp import (boq, boq_import, budget_build, budgets,  # noqa: F401
+                  create, fix_rows, projects)
 
-__all__ = ['attendance', 'leave_approval', 'leave_hr', 'leave_self']
+__all__ = [
+    'attendance', 'leave_approval', 'leave_hr', 'leave_self',
+    'boq', 'boq_import', 'budget_build', 'budgets', 'create', 'projects',
+]

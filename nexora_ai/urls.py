@@ -18,6 +18,9 @@ from django.urls import include, path
 urlpatterns = [
     path('admin/', admin.site.urls),
     path('api/nexora-ai/', include('conversations.urls')),
+    # Same prefix and the same auth: reading a BOQ is part of the assistant,
+    # not a separate product, so it is gated on the same `nexora-ai` feature.
+    path('api/nexora-ai/', include('boq_ingest.urls')),
     path('api/service/', include('service_gateway.urls')),
     # HRM's `reconcile_permissions` asks every sibling service for its
     # permission registry at this exact path, so it is mounted where HRM

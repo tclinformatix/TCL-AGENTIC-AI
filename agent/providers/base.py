@@ -11,6 +11,7 @@ these three things, and anything larger would end up shaped like whichever
 backend was implemented first.
 """
 import abc
+import base64
 import json
 import logging
 import math
@@ -47,10 +48,28 @@ class ProviderError(Exception):
 
 @dataclass
 class ChatMessage:
-    """One turn, in the shape providers agree on."""
+    """One turn, in the shape providers agree on.
+
+    ``content`` is a string for every ordinary turn, and a **list of parts**
+    for a turn that carries something other than text -- today, a page image
+    on its way to a vision model::
+
+        ChatMessage(role='user', content=[
+            {'type': 'text', 'text': 'Transcribe this BOQ page.'},
+            image_part(png_bytes),
+        ])
+
+    Both shapes travel untouched to the backend, and that is the whole of the
+    decision. Flattening a list to a string here would be the tidier-looking
+    option and it would silently drop the image: the request would still be
+    well-formed, the model would still answer, and it would answer about
+    nothing -- a failure with no error anywhere to find it by. A provider that
+    cannot carry parts must say so out loud instead (see
+    :func:`text_of`, which the text-only backends use).
+    """
 
     role: str
-    content: str = ''
+    content: Any = ''
     tool_calls: Optional[list] = None
     tool_call_id: Optional[str] = None
     name: Optional[str] = None
@@ -157,6 +176,85 @@ class LLMProvider(abc.ABC):
 
     def describe(self):
         return {'provider': self.name, 'model': self.model, 'base_url': self.base_url}
+
+
+def image_part(png_bytes, detail='high'):
+    """One page image, as a content part.
+
+    Built here rather than in the ingestion pipeline so the data-URI spelling
+    lives in one place: it is the sort of string that is wrong in a way nothing
+    reports, and a second copy of it would drift.
+
+    ``detail='high'`` is deliberate and it is the expensive choice. A BOQ page
+    is a dense table of small digits, and at ``'low'`` the model is handed a
+    downsampled image in which 4,728.82 and 4,723.82 are the same picture. A
+    wrong rate that looks right is worth more than the tokens saved.
+    """
+    encoded = base64.b64encode(png_bytes).decode('ascii')
+    return {
+        'type': 'image_url',
+        'image_url': {'url': f'data:image/png;base64,{encoded}', 'detail': detail},
+    }
+
+
+def text_of(content):
+    """The text in ``content``, whether it is a string or a list of parts.
+
+    For backends that cannot carry parts. It returns the text and **loses the
+    images**, which is only ever correct when the caller has already decided
+    this backend is not being asked to look at one.
+    """
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, (list, tuple)):
+        return '' if content is None else str(content)
+    pieces = []
+    for part in content:
+        if isinstance(part, str):
+            pieces.append(part)
+        elif isinstance(part, dict) and part.get('type') == 'text':
+            pieces.append(part.get('text') or '')
+    return '\n'.join(piece for piece in pieces if piece)
+
+
+def has_image(content):
+    """Does this content carry something a text-only backend would silently drop?"""
+    if not isinstance(content, (list, tuple)):
+        return False
+    return any(
+        isinstance(part, dict) and part.get('type') not in (None, 'text')
+        for part in content
+    )
+
+
+def flatten_to_text(wire):
+    """Wire messages with every ``content`` reduced to a string.
+
+    For the text-only backends. A message that carries only text flattens with
+    nothing lost; a message carrying an image cannot be sent to a backend that
+    has no way to receive one, so this **raises** rather than quietly posting a
+    prompt about an image the model was never shown.
+
+    Raising is the point. The failure this prevents is the expensive kind: a
+    model that answers fluently and confidently about a document it did not
+    see, which reads as a bad model rather than as a misconfiguration, and
+    which §3d exists to keep out of this service.
+    """
+    flattened = []
+    for row in wire:
+        content = row.get('content')
+        if has_image(content):
+            raise ProviderError(
+                "This backend cannot accept images. Reading a document needs a "
+                "vision-capable model -- set LLM_VISION_MODEL, or point "
+                "LLM_PROVIDER at a backend that supports one.",
+                retryable=False,
+            )
+        if not isinstance(content, str):
+            row = dict(row)
+            row['content'] = text_of(content)
+        flattened.append(row)
+    return flattened
 
 
 def normalise_messages(messages, json_arguments=False):

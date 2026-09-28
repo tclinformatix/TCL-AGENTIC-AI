@@ -97,7 +97,34 @@ def _terms(text):
     return [w for w in _WORD.findall((text or '').lower()) if w not in _STOP]
 
 
-def score(spec, terms, recent_names=(), text=''):
+
+def _is_an_answer(text, terms):
+    """Does this message read as the answer to a question rather than a new one?
+
+    Two shapes, and between them they cover what people actually type when an
+    assistant has just asked them something:
+
+    * **a single unspaced token** -- `250000000`, `2026-10-01`, `RVT-abc-1`,
+      `Infrastructure`. A date splits into three terms and a project code into
+      three more, so counting terms alone would call a date a sentence; what
+      they have in common is that the user typed one thing, not a clause.
+    * **an elliptical phrase** -- two content words or fewer, the same bound
+      continuity uses. "Purbachal Bridge" is an answer; "now show me the
+      attendance report" is a new subject and gets nothing.
+
+    Deliberately not "does it look like a question" or "did the last turn end
+    in a question mark": the model's reply is not something this module should
+    be parsing, and a question asked without a question mark is common.
+    """
+    if not (text or '').strip():
+        return False
+    if len((text or '').strip().split()) == 1:
+        return True
+    return len(terms) <= _ELLIPTICAL
+
+
+def score(spec, terms, recent_names=(), text='', has_attachments=False,
+          offered_last=()):
     """How well this tool matches what was asked.
 
     Coarse on single words and sharp on phrases, and the combination is
@@ -118,6 +145,14 @@ def score(spec, terms, recent_names=(), text=''):
     costs a turn's usefulness and can cost nothing else.
     """
     total = 0.0
+
+    # A tool that reads documents, on a message that carries one. Scored like a
+    # phrase match rather than like a trigger, because the file is the
+    # strongest statement of intent in the message -- stronger than any word
+    # next to it. Tools that do not read documents get nothing from this, so a
+    # file attached to "what is my leave balance" still routes to leave.
+    if has_attachments and spec.reads_documents:
+        total += 5.0
 
     # Phrases first, and scored well above single words -- this is what makes a
     # crowded catalogue navigable. Matched against the raw message rather than
@@ -175,14 +210,41 @@ def score(spec, terms, recent_names=(), text=''):
     if spec.name in recent_names and (total > 0 or len(terms) <= _ELLIPTICAL):
         total += 1.0
 
+    # The answer to a question the assistant just asked.
+    #
+    # `recent_names` is tools that *ran*, and that is not the same set. A write
+    # tool's whole design is to ask before it runs: offered "create a project
+    # called X, value about 25 crore", the model asked what "25 crore" was in
+    # figures -- correctly -- and the reply "250000000" then matched no
+    # trigger, no phrase and no name, so the next turn was offered **nothing**
+    # and the model could only ask again. The tool had been offered and never
+    # called, so continuity above could not see it.
+    #
+    # Bounded the same way continuity is, and for the same reason: only an
+    # elliptical message is leaning on the previous turn. A bare figure, a
+    # date, a name -- these carry no subject of their own and are almost always
+    # answers. "now show me the attendance report" carries its own subject and
+    # gets nothing from this.
+    if offered_last and spec.name in offered_last and _is_an_answer(text, terms):
+        total += 1.0
+
     return total
 
 
-def select(specs, message, budget, recent_names=()):
+def select(specs, message, budget, recent_names=(), has_attachments=False,
+           offered_last=()):
     """The tools to offer for this message, at most ``budget.max_tools``.
 
     ``recent_names`` are tools called earlier in this conversation, which keep a
     small advantage so that follow-ups still reach the tool they are about.
+
+    ``offered_last`` are the tools offered on the **previous** assistant turn,
+    which matter when that turn asked a question: the answer to it usually
+    carries no words the router can score. See :func:`score`.
+
+    ``has_attachments`` says the user sent a **file** with this message, and it
+    changes two things below. It is not a relevance hint -- it is a correction
+    to an assumption this module was built on. See :func:`is_small_talk`.
 
     An empty list is a real answer: see the module docstring. This message is
     not about anything the catalogue covers, and the model is told so.
@@ -193,7 +255,16 @@ def select(specs, message, budget, recent_names=()):
 
     # Before the short-circuit below, not after: a greeting must get no tools
     # whether the catalogue holds fifty or three.
-    if is_small_talk(message):
+    #
+    # An attached file is never small talk, whatever words came with it. This
+    # module assumes a message is made only of its words, and a file breaks
+    # that: "here's the BOQ" is four conversational words carrying a
+    # forty-page document, and without this it is routed exactly like "hi" --
+    # no tools, and a reply explaining that the assistant cannot read files.
+    # It is also the one routing miss that is unrecoverable: a missed question
+    # costs a turn and the user asks again, but the file is the message, and
+    # re-uploading it is the point at which people give up.
+    if not has_attachments and is_small_talk(message):
         return []
 
     if len(specs) <= budget.max_tools:
@@ -204,7 +275,11 @@ def select(specs, message, budget, recent_names=()):
         return specs
 
     terms = _terms(message)
-    scored = [(score(spec, terms, recent_names, message), spec) for spec in specs]
+    scored = [
+        (score(spec, terms, recent_names, message, has_attachments,
+               offered_last), spec)
+        for spec in specs
+    ]
     hits = [(value, spec) for value, spec in scored if value > 0]
 
     if not hits:

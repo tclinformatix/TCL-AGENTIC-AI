@@ -1,0 +1,48 @@
+# Implementation
+
+Full design: `architecture.md`. Every new behaviour goes behind an `off | shadow | on` flag.
+
+## Phase 0 — land and measure
+- [x] Architecture/plan complete
+- [ ] Commit uncommitted AI-repo work (31 paths: router, loop, links, ERP tools, budgeting, ingestion)
+- [ ] Resolve HRM merge conflicts (UU: authentication/utils/service_auth.py, authentication/views.py, manage_permissions/manage_permissions_viewset.py, manage_permissions/matrix_actions.py)
+- [ ] `replay_turns` command: bucket stored turns (routing miss / wrong tool / invalid / unavailable / denied / violation / unsupported) → CSV
+- [ ] `tests/evals/cases.yaml` + `run_evals --samples 8`; record baseline on gpt-5.6-luna and llama3.2:3b
+
+## Phase 1 — interpretation + work state
+- [ ] `agent/intent/spec.py` RequestSpec + validator
+- [ ] `agent/intent/periods.py` deterministic dates (all tiers)
+- [ ] `agent/intent/interpreter.py` (standard+ only, JSON via provider.complete, fallback to lexical)
+- [ ] `agent/intent/policy.py` ambiguity handling (context / assume / ask / must_resolve_before_write)
+- [ ] `conversations.WorkState` model + migration 0007; `agent/work/state.py::merge`
+- [ ] Wire into loop.py/runtime.py (hints ∩ capabilities.allowed, capped max_tools); flag NEXORA_AI_INTERPRETER
+- [ ] prompts.capability_message: data request with no match ≠ chat
+- [ ] Tests; shadow → replay → on
+
+## Phase 2 — discovery catalogue
+- [ ] `agent/discovery/catalogue.py` (tool / dataset / definition entries)
+- [ ] `definitions.py` business glossary
+- [ ] `search.py` generalised scorer; `find_capability` meta-tool (standard+); per-step definitions in loop
+
+## Phase 3 — governed dataset queries
+- [ ] HRM `ai_access/` datasets + query endpoints over dashboard PROVIDERS; `ai_*` attrs on providers
+- [ ] AI `agent/tools/catalog/datasets.py::query_dataset` (Scope.LOCATION)
+- [ ] `agent/evidence/compute.py` deltas/ranking
+- [ ] Rollout: attendance → workforce/leave → payroll → ERP `ai_access/` (finance/inventory/procurement)
+
+## Phase 4 — evidence store
+- [ ] `conversations.Evidence` model; `ToolResult.evidence` (additive); `evidence/reuse.py`
+
+## Phase 5 — verify + render
+- [ ] `evidence/completion.py` + loop continuation note
+- [ ] FigureCheck in grounding.py (shadow first, flag NEXORA_AI_FIGURE_GATE)
+- [ ] `facts` block + "Assumed:" line (frontend, Bootstrap)
+
+## Phase 6 — write adapters
+- [ ] ToolSpec op metadata (effects, idempotency_key, reversible, verify); confirmed.py verify-after-timeout
+
+## Phase 7 — reports/delivery
+- [ ] `export_report` via manifest Export entries; delivery card once an HRM path exists
+
+## Docs
+- [ ] CLAUDE.md §3h Understanding a request, §3i Evidence

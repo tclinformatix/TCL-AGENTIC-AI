@@ -46,6 +46,35 @@ QUESTIONS = {
     'which leaves are pending': 'team_leave_requests',
     'apply leave for TCL10104 on behalf of him': 'apply_leave_for_employee',
     'how many people are absent today': 'attendance_today',
+
+    # ERP. These share almost no vocabulary with leave, so the risk here is not
+    # collision with the leave tools -- it is collision with each other:
+    # "project", "boq" and "budget" all appear in every one of these questions.
+    # What separates them is the phrases.
+    'what projects do we have': 'find_project',
+    'find the purbachal bridge project': 'find_project',
+    'which project is the madani avenue one': 'find_project',
+    'what works are under that project': 'project_works',
+    'list the work packages': 'project_works',
+    'what is in the boq': 'boq_summary',
+    'show me the bill of quantities': 'boq_summary',
+    'what is the boq total': 'boq_summary',
+    'how much is budgeted for that item': 'budget_status',
+    'is the budget over budget': 'budget_status',
+    'what is the budget status': 'budget_status',
+    'read this boq and set it up': 'import_boq_document',
+    'import the boq from this pdf': 'import_boq_document',
+    'make a budget for that boq item': 'build_budget',
+    'cost this item and see if it fits': 'build_budget',
+    # Asking about a budget and asking for one both start with the same word.
+    'budget the rcc pile line in BOQH-1': 'build_budget',
+    'what is the budget for the foundation work': 'budget_status',
+    'create a project for the purbachal bridge': 'create_project',
+    'set up a new project': 'create_project',
+    'add a work called foundation to that project': 'create_project_work',
+    'create an empty boq for that work': 'create_boq_header',
+    'add a line item to the boq for CE2E': 'create_boq_item',
+    'add a boq item under the purbachal project': 'create_boq_item',
 }
 
 
@@ -299,3 +328,63 @@ class SmallTalkTests(SimpleTestCase):
         should not get a different code path for it."""
         self.assertFalse(router.is_small_talk(''))
         self.assertFalse(router.is_small_talk(None))
+
+
+class AnsweringTheAssistantsQuestionTests(SimpleTestCase):
+    """The answer to a question the assistant just asked must reach a tool.
+
+    Found live, in the panel. "create a project called Claude E2E Test Bridge,
+    value about 25 crore" correctly offered `create_project`, and the model --
+    also correctly -- asked what "25 crore" was in figures rather than
+    guessing. The reply was `250000000`, which matches no trigger, no phrase
+    and no tool name, so the next turn was offered **nothing** and the only
+    thing the model could do was ask the same question again. The user was in a
+    loop the assistant had started.
+
+    `recent_names` could not save it: that is tools which *ran*, and a write
+    tool's entire design is to ask before it runs. Offered and never called is
+    the normal state of `create_project` at exactly the moment continuity is
+    needed most.
+
+    The bound is the same one continuity uses, because the risk is the same:
+    only a message with no subject of its own is leaning on the previous turn.
+    """
+
+    def setUp(self):
+        self.specs = all_specs()
+        self.offered = ('create_project', 'find_project')
+
+    def _names(self, message, offered_last=None):
+        return [
+            spec.name for spec in router.select(
+                self.specs, message, MINIMAL,
+                offered_last=self.offered if offered_last is None else offered_last,
+            )
+        ]
+
+    def test_a_bare_figure_reaches_the_tool_that_asked_for_it(self):
+        self.assertIn('create_project', self._names('250000000'))
+
+    def test_so_does_a_bare_date_or_name(self):
+        for answer in ('2026-10-01', 'Infrastructure', 'Purbachal Bridge'):
+            with self.subTest(answer=answer):
+                self.assertIn('create_project', self._names(answer))
+
+    def test_a_message_with_its_own_subject_gets_nothing_from_this(self):
+        """The rule that stops this becoming permanent. "show me the
+        attendance report" has changed the subject, whatever was offered
+        before it."""
+        self.assertNotIn(
+            'create_project',
+            self._names('now show me the attendance report for last month'),
+        )
+
+    def test_nothing_offered_before_means_nothing_carried(self):
+        """A bare figure on the first message of a conversation is still a
+        message about nothing, and gets no tools."""
+        self.assertEqual(self._names('250000000', offered_last=()), [])
+
+    def test_small_talk_is_still_small_talk(self):
+        """The short-circuit runs first and must stay first: "ok" after a
+        question is not an instruction to act."""
+        self.assertEqual(self._names('ok thanks'), [])

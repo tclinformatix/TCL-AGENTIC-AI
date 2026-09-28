@@ -7,7 +7,7 @@ which is enough to prove every layer between the browser and here.
 
 Never selected by accident: it is only used when ``LLM_PROVIDER=echo``.
 """
-from .base import LLMProvider, StreamChunk, Usage, normalise_messages
+from .base import LLMProvider, StreamChunk, Usage, flatten_to_text, normalise_messages
 
 
 class EchoProvider(LLMProvider):
@@ -15,7 +15,7 @@ class EchoProvider(LLMProvider):
     name = 'echo'
 
     async def stream_chat(self, messages, tools=None, **options):
-        wire = normalise_messages(messages)
+        wire = flatten_to_text(normalise_messages(messages))
         last_user = next(
             (m.get('content', '') for m in reversed(wire) if m.get('role') == 'user'),
             '',
