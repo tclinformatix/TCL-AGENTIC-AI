@@ -208,9 +208,45 @@ class TurnLedger:
         #: into this prompt (see :func:`agent.context.carried_findings`).
         #: Supports a *read* claim and nothing else -- see :attr:`had_evidence`.
         self.carried = False
+        #: What :mod:`agent.intent.interpreter` and :mod:`agent.intent.policy`
+        #: made of this turn, when ``NEXORA_AI_INTERPRETER`` is not ``'off'``.
+        #: ``None`` otherwise -- the common case today, and every consumer of
+        #: :meth:`to_log` must keep treating its absence as "no interpretation
+        #: ran" rather than "ran and found nothing". This is a record for
+        #: comparing shadow output against real turns; it never feeds back into
+        #: what this turn offers or says.
+        self.interpreted = None
+        #: Ids of any :class:`conversations.models.Evidence` rows this turn
+        #: wrote, as strings. Filled in by :mod:`agent.loop` after
+        #: :meth:`record`, once each row's id is known -- not by ``record``
+        #: itself, which only ever sees the pre-persistence
+        #: :class:`~agent.evidence.record.EvidenceRecord`, not a saved row.
+        #: Read by :func:`agent.work.state.merge` to grow
+        #: ``WorkState.state['evidence_ids']``.
+        self.evidence_ids = []
+        #: ``{'missing': [...], 'partial': bool}`` from
+        #: :mod:`agent.evidence.completion`, or ``None`` when the interpreter
+        #: was off this turn (nothing to check ``spec.actions`` against).
+        #: Set once, at the end of the turn -- not per round, unlike the
+        #: system note :mod:`agent.loop` may add mid-turn from the same
+        #: check -- so this is always the turn's *final* answer to "did it
+        #: get everything its own actions asked for", for measurement.
+        self.completion = None
+        #: ``{'unsupported': [...]}`` from :class:`FigureCheck`, or ``None``
+        #: when ``NEXORA_AI_FIGURE_GATE`` is ``'off'`` this turn. Shadow-mode
+        #: telemetry only -- nothing in this module or :mod:`agent.loop` reads
+        #: it back to change what was said; see ``FigureCheck``'s own
+        #: docstring for why that is permanent, not a stage of a rollout.
+        self.figures = None
 
     def record(self, name, result):
         self.entries.append({'tool': name, **result.to_log()})
+
+    def interpret(self, record):
+        self.interpreted = record
+
+    def complete(self, missing_actions):
+        self.completion = {'missing': list(missing_actions), 'partial': bool(missing_actions)}
 
     def offer(self, specs):
         self.offered = tuple(specs)
@@ -284,11 +320,18 @@ class TurnLedger:
         return True
 
     def to_log(self):
-        return {
+        record = {
             'tools_offered': [spec.name for spec in self.offered],
             'calls': self.entries,
             'violations': self.violations,
         }
+        if self.interpreted is not None:
+            record['interpreted'] = self.interpreted
+        if self.completion is not None:
+            record['completion'] = self.completion
+        if self.figures is not None:
+            record['figures'] = self.figures
+        return record
 
 
 def inspect(sentence, ledger):
@@ -511,3 +554,166 @@ class ClaimGate:
             "\n\nAnything on that list that changes a record, I will show you "
             "first and only do once you confirm it."
         )
+
+
+# -- FigureCheck: does a finished reply's numbers match what backs it? ------
+#
+# Phase 5's other half of "checked before the user sees it." ClaimGate above
+# catches an invented *action* -- a claim with no call behind it at all.
+# FigureCheck catches something narrower and, in a way, sneakier: a real tool
+# ran, the reply is about a real subject, and one number in it is simply
+# wrong -- transposed, from the wrong period, or arithmetic the model did
+# itself instead of reading. Nothing before this module could tell "61.5%"
+# from "65.1%" apart; both look exactly as confident.
+#
+# It ships in shadow only (flag NEXORA_AI_FIGURE_GATE, checked by
+# agent.loop, never by this module -- FigureCheck itself has no opinion on
+# whether it is allowed to run). It never blocks and never rewrites a reply:
+# the whole point of shadow mode is to measure a false-positive rate against
+# real traffic before anything is asked to trust this the way ClaimGate is
+# trusted. It also runs once, on the finished reply, not sentence by sentence
+# during streaming -- unlike a fabricated claim, a wrong figure needs the
+# whole reply and everything this turn produced to judge, and shadow mode has
+# no user-facing deadline to hold text back for.
+
+#: A number-looking token: an optional sign, digits with optional thousands
+#: separators, an optional decimal part, an optional trailing percent. Loose
+#: on purpose -- a token this misses is one this check simply has nothing to
+#: say about, which is the safe direction to be wrong in for a shadow-mode
+#: measurement tool.
+_NUMBER = re.compile(r'-?\d[\d,]*(?:\.\d+)?%?')
+
+#: Spans that read as a date, stripped from a sentence before numbers are
+#: pulled out of it -- "20 September 2026" must not be read as the figures
+#: 20 and 2026. Deliberately not exhaustive (no numeric-only dates like
+#: "2026-09-01" beyond the ISO form below): a date this misses still only
+#: costs a bare year, caught separately in :func:`_numbers_in` below, not a
+#: false claim about missing data.
+_MONTH = (
+    r'January|February|March|April|May|June|July|August|September|'
+    r'October|November|December'
+)
+_DATE_SPAN = re.compile(
+    r'\b\d{4}-\d{2}-\d{2}\b'
+    r'|\b\d{1,2}(?:st|nd|rd|th)?\s+(?:' + _MONTH + r')(?:,?\s+\d{4})?\b'
+    r'|\b(?:' + _MONTH + r')\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+\d{4})?\b'
+    r'|\b(?:' + _MONTH + r')\s+\d{4}\b',
+    re.IGNORECASE,
+)
+
+#: A bare four-digit number in this range reads as a year even with no month
+#: beside it ("this year (2026)", "since 2025") -- excluded unconditionally,
+#: the one deliberate gap the date-span stripping above cannot close because
+#: there is no month token to anchor on.
+_YEAR_RANGE = range(1900, 2100)
+
+
+def _numbers_in(text):
+    """Every number this check can find in ``text``, as a set of floats.
+
+    Percent signs are dropped (post-normalisation, ``"61.5%"`` and ``61.5``
+    from a raw payload are the same claim), thousands separators are dropped,
+    and a bare year is dropped -- see :data:`_YEAR_RANGE`. Returned as a
+    ``set``: a repeated figure ("18 days... 18 days remaining") is one claim
+    to check, not two.
+    """
+    text = _DATE_SPAN.sub(' ', text or '')
+    values = set()
+    for match in _NUMBER.finditer(text):
+        token = match.group().rstrip('%')
+        try:
+            value = float(token.replace(',', ''))
+        except ValueError:
+            continue
+        if '.' not in token and int(value) in _YEAR_RANGE:
+            continue
+        values.add(value)
+    return values
+
+
+def _close(a, b):
+    """Rounding tolerance: 1% relative, or 0.1 absolute for small numbers --
+    whichever is larger, so "61.5" reads as the same claim as a stored
+    "61.53" without also passing "61.5" against a stored "68".
+
+    Compared by magnitude, sign dropped on both sides -- "down 30.4 points"
+    and a stored delta of ``-30.4`` are the same claim; the direction word
+    already carries the sign, and a phrase that repeated it ("down -30.4")
+    would read wrong. A real sign error (claiming *up* when the stored delta
+    is negative) is a wording problem this check cannot see either way -- it
+    only ever judges figures, never the words around them.
+    """
+    a, b = abs(a), abs(b)
+    return abs(a - b) <= max(0.1, b * 0.01)
+
+
+def _flatten_numbers(value):
+    """Every numeric leaf in a JSON-shaped structure, as a set of floats.
+
+    ``bool`` is excluded explicitly -- it is an ``int`` subclass in Python,
+    and a stray ``True`` in a payload must never silently license the number
+    ``1.0`` in a reply.
+    """
+    found = set()
+    if isinstance(value, bool):
+        return found
+    if isinstance(value, (int, float)):
+        found.add(float(value))
+    elif isinstance(value, dict):
+        for item in value.values():
+            found |= _flatten_numbers(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            found |= _flatten_numbers(item)
+    return found
+
+
+def collect_known_values(texts=(), evidence=()):
+    """Every number a reply may legitimately state, from this turn alone.
+
+    ``texts`` is rendered prose already known to be true -- each
+    :class:`~agent.tools.results.ToolResult` this turn produced
+    (``for_user``, never ``text``: the same split :attr:`ToolResult.for_user`
+    itself draws, since ``note`` can carry figures meant only for the model)
+    and the user's own message, whose numbers are theirs to restate.
+    ``evidence`` is this turn's :class:`~agent.evidence.record.EvidenceRecord`
+    tuples, flattened field by field -- a raw figure a formatter never
+    happened to print in prose (say, a coverage percentage) is still backed.
+
+    Together these cover a derived number too, not only a raw one: a
+    delta ``compute.delta()`` computed is not itself in any evidence's
+    ``values``, but it *is* in the tool's own rendered text, which is where
+    every number a formatter actually prints ends up either way.
+    """
+    values = set()
+    for text in texts:
+        values |= _numbers_in(text)
+    for record in evidence:
+        values |= _flatten_numbers(getattr(record, 'values', None))
+        values |= _flatten_numbers(getattr(record, 'coverage', None))
+    return values
+
+
+class FigureCheck:
+    """Do a finished reply's numbers match what this turn actually backs?
+
+    Shadow-mode only -- see the module-level note above this class for why
+    that is a deliberate, permanent property of *using* this class from
+    :mod:`agent.loop`, not a limitation of the class itself. This class has
+    no gate of its own; it is pure comparison, so it can be unit-tested
+    without a flag, a ledger or a database anywhere in reach.
+    """
+
+    def __init__(self, known_values):
+        self.known = set(known_values)
+
+    def unsupported(self, reply_text):
+        """Numbers in ``reply_text`` that match nothing in ``known_values``,
+        within :func:`_close`'s tolerance. A sorted tuple, not a set: this is
+        read as a log line and a log line should not vary run to run for the
+        same input.
+        """
+        return tuple(sorted(
+            value for value in _numbers_in(reply_text)
+            if not any(_close(value, known) for known in self.known)
+        ))

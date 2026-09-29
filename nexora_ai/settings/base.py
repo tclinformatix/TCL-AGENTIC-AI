@@ -305,6 +305,62 @@ LLM_MAX_CONTEXT_MESSAGES = _as_int(os.environ.get('LLM_MAX_CONTEXT_MESSAGES'), 2
 # 'minimal' | 'standard' | 'advanced'. Empty means "work it out".
 LLM_TIER = os.environ.get('LLM_TIER', '')
 
+# The structured interpretation call (agent/intent/interpreter.py), which
+# understands a request instead of only matching it against tool triggers.
+# Standard and advanced tiers only -- minimal-tier turns never call it,
+# whatever this says.
+#
+# 'off'    -- today's behaviour exactly. No extra model call, nothing written.
+# 'shadow' -- the interpreter runs and conversations.WorkState is written, but
+#             neither changes what tools are offered or what the reply says.
+#             For comparing against replay_turns/run_evals before trusting it.
+# 'on'     -- the interpretation is acted on: capability_hints are unioned
+#             into what is offered, decision.ask_field clears offered tools
+#             and asks one question, decision.blocked_write refuses a write
+#             before it runs. See docs/claude-tasks/ai-request-understanding/
+#             progress.md for the rollout history.
+NEXORA_AI_INTERPRETER = os.environ.get('NEXORA_AI_INTERPRETER', 'off')
+
+# The find_capability meta-tool (agent/tools/catalog/discovery.py), which
+# lets the model search the tool catalogue and business glossary itself
+# instead of being told flatly that nothing matched. Standard and advanced
+# tiers only, whatever this says -- a minimal-tier turn never carries it.
+#
+# 'off' -- today's behaviour exactly: the tool is registered (so a stray
+#          call to it fails cleanly, see agent.tools.executor) but never
+#          offered.
+# 'on'  -- offered on every standard/advanced turn, and any tool it matches
+#          becomes callable for the rest of that turn. A real behaviour
+#          change -- see the plan doc before flipping this in a shared
+#          environment.
+NEXORA_AI_FIND_CAPABILITY = os.environ.get('NEXORA_AI_FIND_CAPABILITY', 'off')
+
+# FigureCheck (agent/grounding.py), Phase 5's other honesty check: does a
+# finished reply's numbers match what this turn's tools and evidence
+# actually backed. Unlike ClaimGate, which blocks a sentence as it streams,
+# this only ever runs once, on the whole reply, and only ever logs -- there
+# is no 'on' value. It stays shadow-only until replay shows an acceptable
+# false-positive rate against real traffic; see docs/claude-tasks/
+# ai-request-understanding/plan.md's Phase 5 section.
+#
+# 'off'    -- today's behaviour exactly. No check, nothing written.
+# 'shadow' -- FigureCheck runs after every reply and the result is logged to
+#             Message.grounding['figures']. Never changes what is said.
+NEXORA_AI_FIGURE_GATE = os.environ.get('NEXORA_AI_FIGURE_GATE', 'off')
+
+# The `facts` block (agent/evidence/facts.py) and the "Assumed: ..." block,
+# Phase 5's rendering step: scalar figures this turn's evidence actually
+# backed, and the field names the interpreter assumed rather than asked
+# about, both handed to the frontend as data next to the findings panel --
+# not folded into the model's own prose. See architecture.md's "Frontend
+# (Nexora Frontend, small)" section.
+#
+# 'off' -- today's behaviour exactly. No 'facts'/'assumed' SSE event, no
+#          Message.blocks['facts']/['assumed'].
+# 'on'  -- both are computed and sent, from this turn's real evidence
+#          records and decision.assumed -- never from the model's reply.
+NEXORA_AI_FACTS_BLOCK = os.environ.get('NEXORA_AI_FACTS_BLOCK', 'off')
+
 NEXORA_AI_SYSTEM_PROMPT = os.environ.get('NEXORA_AI_SYSTEM_PROMPT') or (
     "You are Nexora AI, the assistant built into the Nexora business suite by "
     "TCL Informatix Ltd. You help employees with the HR, payroll, accounting, "

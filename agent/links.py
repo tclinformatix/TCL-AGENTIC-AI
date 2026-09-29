@@ -246,3 +246,23 @@ def budget_job(header_id, company_id, job_id, label='Review the budget lines'):
     """The budget, with the import waiting for confirmation open on it."""
     return reference(label, BUDGET_DETAIL_JOB, record=True, header_id=header_id,
                      company_id=company_id, job_id=job_id)
+
+
+# ---------------------------------------------------------------------------
+# Report hub pages (Phase 7, `agent.reporting`). Each domain's page --
+# `src/app/(admin)/attendance/attendance-reports/page.jsx` and its siblings --
+# is a thin wrapper around the frontend's `ReportHub` component, which reads
+# `?report=<slug>` as the URL-addressable "which report is open" state (that
+# component's own comment: "so the URL is shareable"). `export_report`
+# (`agent/tools/catalog/reports.py`) never fetches a file itself, exactly
+# like every other tool in this module never invents a URL -- it only points
+# at the page where the real period/filter controls and the PDF/Excel
+# download already live, built from the same `report_engine` slugs HRM's own
+# `dashboard/manifest/catalog.py::Export` entries name.
+ATTENDANCE_REPORT_HUB = '/attendance/attendance-reports?report={slug}'
+EMPLOYEE_REPORT_HUB = '/employees/employee-reports?report={slug}'
+PAYROLL_REPORT_HUB = '/payroll/payroll-reports?report={slug}'
+
+
+def report_hub(template, slug, label):
+    return reference(label, template, slug=slug)

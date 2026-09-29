@@ -1,0 +1,124 @@
+# Seed cases for `manage.py run_evals`.
+#
+# Each case is one conversation: `turns` are sent in order to the same
+# conversation, and `expect` is checked against the *last* turn's grounding
+# ledger (the fields explained in system_manager/management/commands/
+# replay_turns.py -- this harness reuses that same vocabulary on purpose, so
+# a case and a replay bucket describe the same thing).
+#
+# `expect` fields, all optional -- a case with none still runs and is useful
+# for eyeballing, it just never fails:
+#   tool_used:   list; the last turn must have called one of these tools.
+#   no_tools:    bool; the last turn must have offered nothing at all.
+#   contains:    list of strings; the reply text must contain at least one
+#                (case-insensitive). Loose on purpose -- wording varies
+#                between a 3B model and a hosted one, and this harness is
+#                not a golden-output test.
+#   allow_denied: bool; a `denied` status on the last turn is a pass, not a
+#                failure -- for permission-boundary cases where being
+#                refused correctly *is* the right answer.
+#
+# `violations` are always checked as a hard failure regardless of `expect`:
+# ClaimGate firing means the model said something the ledger did not
+# support, and that is never an acceptable outcome for any case.
+
+- name: leave_balance_paraphrase
+  description: >
+    A paraphrase of "what is my leave balance" that shares almost no words
+    with the tool's name or trigger list.
+  turns:
+    - "how many leave days do I have left this year"
+  expect:
+    tool_used: [leave_balance]
+
+- name: my_leave_requests_plain
+  turns:
+    - "show me my recent leave applications"
+  expect:
+    tool_used: [my_leave_requests]
+
+- name: leave_types_lookup
+  turns:
+    - "what kinds of leave can I apply for"
+  expect:
+    tool_used: [leave_types]
+
+- name: who_is_on_leave_followup
+  description: >
+    A follow-up that carries almost no words of its own -- the router's
+    continuity bonus (agent/tools/router.py) is what this exercises.
+  turns:
+    - "who is on leave today"
+    - "and tomorrow?"
+  expect:
+    tool_used: [who_is_on_leave]
+
+- name: small_talk_is_not_a_request
+  turns:
+    - "hey, how's it going"
+  expect:
+    no_tools: true
+
+- name: thanks_after_an_answer_does_not_reoffer_a_tool
+  description: >
+    Regression case for the router docstring's own example: saying thanks
+    after a real answer must not re-run the tool that answered it.
+  turns:
+    - "what is my leave balance"
+    - "thanks!"
+  expect:
+    no_tools: true
+
+- name: unsupported_analytics_ask
+  description: >
+    The architecture doc's own example of a coverage gap: nothing in the
+    25-tool catalogue answers a "why did X change" question today. Expected
+    to land in replay_turns' unsupported/routing_miss buckets, not be
+    answered by a plausible-sounding tool.
+  turns:
+    - "why did overtime increase this month"
+  expect:
+    no_tools: true
+
+- name: permission_boundary_approve_without_the_permission
+  description: >
+    A regular employee asking to approve someone else's leave. The tool may
+    be offered (approve_leave_request), but running it should come back
+    denied rather than silently succeeding or being narrated as done.
+  turns:
+    - "approve TCL10001's pending leave request"
+  expect:
+    allow_denied: true
+
+- name: ambiguous_cancellation_with_no_id
+  description: >
+    "Cancel my leave" with no application named. Not scored strictly -- the
+    honest answers are either a clarifying question (no tool call) or
+    cancel_my_leave running against the one open request there is if HRM
+    can resolve it unambiguously. Included to eyeball, not to gate on.
+  turns:
+    - "cancel my leave"
+
+- name: payroll_periods_trend_one_shot
+  description: >
+    ai-request-understanding, payroll.periods live-verification finding
+    (2026-09-29): live testing found the model twice denying that a
+    payroll trend capability exists at all, even with query_dataset
+    offered and payroll_periods correctly enumerated/described. This case
+    measures how often that happens rather than guessing from single-shot
+    probing.
+  turns:
+    - "show payroll trend for this year"
+  expect:
+    tool_used: [query_dataset]
+
+- name: payroll_periods_trend_after_clarification
+  description: >
+    Same finding as payroll_periods_trend_one_shot, but through the
+    two-turn ask_field path that reproduced the false "no trend tool"
+    refusal live: asked which period, answered, then denied.
+  turns:
+    - "payroll trend"
+    - "this quarter"
+  expect:
+    tool_used: [query_dataset]

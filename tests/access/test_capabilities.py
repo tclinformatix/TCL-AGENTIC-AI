@@ -48,7 +48,7 @@ def snapshot(permissions=None, locations=(), companies=(), is_superuser=False,
 
 def spec(name='thing', requires=(('employee-leave', 'view'),), scope=Scope.SELF,
          mutating=False, handler=None, mode='all', confirm=Confirm.ALWAYS,
-         preview=None):
+         preview=None, meta=False):
     if mutating and confirm == Confirm.ALWAYS and preview is None:
         preview = lambda arguments, context: proposed(
             'Ask them to confirm.', a_card(),
@@ -65,6 +65,7 @@ def spec(name='thing', requires=(('employee-leave', 'view'),), scope=Scope.SELF,
         mutating=mutating,
         confirm=confirm,
         preview=preview,
+        meta=meta,
     )
 
 
@@ -120,6 +121,57 @@ class PermissionResolutionTests(SimpleTestCase):
         message = caps.refusal_for('thing')
         self.assertIn('employee-leave:view', message)
         self.assertIn('administrator', message)
+
+
+class MetaToolTests(SimpleTestCase):
+    """A meta tool (find_capability) is callable but never counted as a
+    held ability -- see ToolSpec.meta. A tool with requires=() that skipped
+    this exclusion made every caller, including one with no real HRM
+    permissions, appear to hold an ability, which broke the assistant's
+    "you hold nothing" messaging for exactly that caller."""
+
+    def test_a_meta_tool_is_absent_from_allowed_even_with_no_requires(self):
+        caps = resolve(snapshot({}), [spec(name='find_capability', requires=(), meta=True)])
+        self.assertFalse(caps.allows('find_capability'))
+        self.assertEqual(caps.allowed, ())
+
+    def test_a_meta_tool_is_absent_from_denied_too(self):
+        # Not merely "not allowed" -- it must not appear in `denied` either,
+        # or a refusal message would describe a permission that does not
+        # actually govern this tool.
+        caps = resolve(snapshot({}), [spec(name='find_capability', requires=(), meta=True)])
+        self.assertEqual(caps.denied, ())
+
+    def test_a_caller_with_a_real_ability_is_unaffected_by_a_meta_tool_alongside_it(self):
+        caps = resolve(
+            snapshot({'employee-leave': ['view']}),
+            [spec(), spec(name='find_capability', requires=(), meta=True)],
+        )
+        self.assertEqual([s.name for s in caps.allowed], ['thing'])
+
+    def test_the_executor_runs_a_meta_tool_despite_it_never_being_allowed(self):
+        meta = spec(name='find_capability', requires=(), meta=True,
+                    handler=lambda arguments, context: ok('found it'))
+        caps = resolve(snapshot({}), [meta])
+        context = ToolContext(user=None, user_token='t', conversation_id='c', access=caps.access)
+
+        with mock.patch('agent.tools.executor.get_tool', return_value=meta):
+            result = execute({'name': 'find_capability', 'arguments': {}}, caps, context, STANDARD)
+
+        self.assertEqual(result.status, Status.OK)
+        self.assertEqual(result.text, 'found it')
+
+    def test_a_non_meta_tool_still_needs_the_permission_check(self):
+        # The bypass in the executor is specific to spec.meta -- confirms it
+        # does not accidentally widen to every tool with requires=().
+        free = spec(name='free_thing', requires=())
+        caps = resolve(snapshot({}), [])  # 'free_thing' never resolved, so never allowed
+        context = ToolContext(user=None, user_token='t', conversation_id='c', access=caps.access)
+
+        with mock.patch('agent.tools.executor.get_tool', return_value=free):
+            result = execute({'name': 'free_thing', 'arguments': {}}, caps, context, STANDARD)
+
+        self.assertEqual(result.status, Status.DENIED)
 
 
 class WriteCeilingTests(SimpleTestCase):

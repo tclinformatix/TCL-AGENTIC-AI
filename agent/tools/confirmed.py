@@ -273,6 +273,9 @@ def _run(spec, interaction, extra, user, user_token, option, card, values):
             return refused(_refusal_note(exc.message),
                            service=spec.service, mutating=spec.mutating)
         logger.warning("Confirmed write %s failed: %s", spec.name, exc)
+        verified = _verify_ambiguous_write(spec, runner, arguments, scoped)
+        if verified is not None:
+            return verified
         return unavailable(
             "That did not go through, and nothing was changed. Please try again "
             "or use the Nexora screen.",
@@ -283,6 +286,9 @@ def _run(spec, interaction, extra, user, user_token, option, card, values):
         # already been told what would happen. Logged with a traceback, reported
         # as a plain failure, and never as a success.
         logger.exception("Confirmed write %s failed", spec.name)
+        verified = _verify_ambiguous_write(spec, runner, arguments, scoped)
+        if verified is not None:
+            return verified
         return unavailable(
             "That did not go through, and nothing was changed. Please try again "
             "or use the Nexora screen.",
@@ -307,6 +313,38 @@ def _run(spec, interaction, extra, user, user_token, option, card, values):
     if runner is spec.preview and result.status != Status.PROPOSED:
         result.mutating = False
 
+    return result
+
+
+def _verify_ambiguous_write(spec, runner, arguments, context):
+    """A second look at a write whose own response was lost, not a real
+    answer -- a timeout or a 5xx says HRM did not *tell* this process what
+    happened, not that nothing did. See ``ToolSpec.verify``'s docstring for
+    the contract.
+
+    Only for an actual write attempt: a PREVIEW stage's ``runner`` is
+    ``spec.preview``, which never writes by definition (see the docstring on
+    :meth:`ToolSpec.preview`), so there is nothing for a verify call to have
+    caught -- calling it anyway would mean asking "did this write happen" for
+    the one call this module guarantees never does.
+
+    Never raises: a verify handler failing on top of the write it was asked
+    about is not a worse outcome to invent, it is the same "we could not
+    tell" this exists to answer honestly for."""
+    if not spec.mutating or spec.verify is None or runner is not spec.handler:
+        return None
+    try:
+        result = spec.verify(arguments, context)
+    except Exception:
+        logger.exception("verify() for %s raised while checking an ambiguous write", spec.name)
+        return None
+    if result is None:
+        return None
+    if not isinstance(result, ToolResult):
+        logger.error("verify() for %s returned %r, not a ToolResult", spec.name, type(result))
+        return None
+    result.service = result.service or spec.service
+    result.mutating = spec.mutating
     return result
 
 

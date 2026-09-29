@@ -125,6 +125,15 @@ class ToolResult:
     #: is the thing the frontend deliberately does not do.
     references: tuple = field(default_factory=tuple)
 
+    #: Durable, structured facts this call actually retrieved, as
+    #: :class:`~agent.evidence.record.EvidenceRecord`. Additive: the tools
+    #: that predate Phase 4 return nothing here and are unaffected -- ``text``
+    #: and ``data`` still carry everything they always did. Persisted by
+    #: :mod:`agent.loop` into :class:`conversations.models.Evidence` once the
+    #: turn's message is known; a handler never touches that table directly,
+    #: the same way it never touches ``Message`` or ``Conversation``.
+    evidence: tuple = field(default_factory=tuple)
+
     @property
     def for_user(self):
         """The text as a person should read it.

@@ -819,6 +819,124 @@ class HrmRefusalTests(TestCase):
         self.assertFalse(outcome.wrote)
 
 
+class AmbiguousWriteVerifyTests(TestCase):
+    """Phase 6: a write whose own response was lost gets one more look,
+    through ``ToolSpec.verify``, before being reported at all.
+
+    A 5xx or a timeout on a *handler* call (never a preview -- see
+    ``_verify_ambiguous_write``'s own guard) is exactly the case
+    ``ServiceClient`` never retries, because HRM may have applied the write
+    before the response was lost. Guessing wrong in either direction is a
+    real failure, which is the whole reason ``verify`` exists rather than
+    trusting today's blanket "that did not go through".
+    """
+
+    def setUp(self):
+        self.conversation = Conversation.objects.create(
+            user_id=USER_ID, company_reference_id=4,
+        )
+        self.row = PendingInteraction.objects.create(
+            conversation=self.conversation,
+            user_id=USER_ID,
+            kind=Kind.CONFIRM,
+            payload=a_card().to_payload(),
+            tool_name='apply_for_leave',
+            arguments={'leave_policy_id': '7'},
+            expires_at=timezone.now() + timedelta(minutes=30),
+        )
+        snapshot = mock.patch(
+            'agent.tools.confirmed.snapshot_for', return_value=a_snapshot(),
+        )
+        snapshot.start()
+        self.addCleanup(snapshot.stop)
+
+    def _ambiguous(self, verify=None, raise_exc=None):
+        def handler(arguments, context):
+            raise raise_exc or ServiceError('Gateway Timeout', status_code=504, service='hrm')
+
+        tool = mock.patch(
+            'agent.tools.confirmed.get_tool',
+            return_value=a_write_tool(handler=handler, verify=verify),
+        )
+        tool.start()
+        self.addCleanup(tool.stop)
+        return execute_confirmed(self.row, a_user(), 'token', 'submit', None)
+
+    def test_no_verify_declared_keeps_todays_wording(self):
+        """The default: a mutating tool with no ``verify`` gets no second
+        look, exactly as before this existed."""
+        outcome = self._ambiguous(verify=None)
+
+        self.assertEqual(outcome.result.status, Status.UNAVAILABLE)
+        self.assertFalse(outcome.wrote)
+
+    def test_verify_confirming_the_write_landed_is_reported_as_a_success(self):
+        seen = {}
+
+        def verify(arguments, context):
+            seen['arguments'] = arguments
+            return ok('Your leave request was submitted.')
+
+        outcome = self._ambiguous(verify=verify)
+
+        self.assertEqual(outcome.result.status, Status.OK)
+        self.assertTrue(outcome.wrote)
+        self.assertEqual(seen['arguments']['leave_policy_id'], '7')
+
+    def test_verify_confirming_nothing_happened_is_reported_as_refused(self):
+        def verify(arguments, context):
+            return unavailable('That did not go through, and nothing was changed.')
+
+        outcome = self._ambiguous(verify=verify)
+
+        self.assertEqual(outcome.result.status, Status.UNAVAILABLE)
+        self.assertFalse(outcome.wrote)
+
+    def test_verify_returning_none_falls_back_to_todays_wording(self):
+        """``None`` means "genuinely could not tell" -- not a status of its
+        own, and not silently treated as success or failure."""
+        outcome = self._ambiguous(verify=lambda arguments, context: None)
+
+        self.assertEqual(outcome.result.status, Status.UNAVAILABLE)
+        self.assertFalse(outcome.wrote)
+
+    def test_a_verify_that_raises_is_swallowed_not_surfaced(self):
+        """A verify handler failing on top of the write it was asked about
+        must not become a worse error than the one already being reported."""
+        def verify(arguments, context):
+            raise RuntimeError('boom')
+
+        outcome = self._ambiguous(verify=verify)
+
+        self.assertEqual(outcome.result.status, Status.UNAVAILABLE)
+
+    def test_verify_is_never_consulted_for_a_preview_stage(self):
+        """A PREVIEW never writes by definition -- there is nothing for a
+        verify call to have caught, so it must not be asked to."""
+        called = []
+
+        def verify(arguments, context):
+            called.append(True)
+            return ok('should never be reached')
+
+        def preview(arguments, context):
+            raise ServiceError('Gateway Timeout', status_code=504, service='hrm')
+
+        self.row.stage = 'preview'
+        self.row.save(update_fields=['stage'])
+
+        tool = mock.patch(
+            'agent.tools.confirmed.get_tool',
+            return_value=a_write_tool(preview=preview, verify=verify),
+        )
+        tool.start()
+        self.addCleanup(tool.stop)
+        outcome = execute_confirmed(self.row, a_user(), 'token', 'submit', None)
+
+        self.assertEqual(outcome.result.status, Status.UNAVAILABLE)
+        self.assertFalse(called)
+
+
 class RefusalWordingTests(SimpleTestCase):
     """The sentence a refused write produces.
 

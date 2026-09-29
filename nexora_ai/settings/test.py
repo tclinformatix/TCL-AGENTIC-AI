@@ -75,6 +75,16 @@ LLM_PROVIDER = 'echo'
 LLM_MODEL = 'test-model'
 LLM_BASE_URL = 'http://llm.test.invalid'
 
+# Fixed 'off', for the same reason SERVICE_AUTH_SECRET etc. are fixed above: a
+# developer's real .env -- including a shadow-mode rollout on their own dev
+# server -- must never change what the suite proves. Tests that specifically
+# exercise shadow mode (tests/agent/test_loop.py) turn it on explicitly with
+# @override_settings, which this does not block.
+NEXORA_AI_INTERPRETER = 'off'
+NEXORA_AI_FIND_CAPABILITY = 'off'
+NEXORA_AI_FIGURE_GATE = 'off'
+NEXORA_AI_FACTS_BLOCK = 'off'
+
 MEDIA_ROOT = os.path.join(BASE_DIR, 'Media_Files', 'test')  # noqa: F405
 STATIC_URL = 'static/'
 STATIC_ROOT = os.path.join(BASE_DIR, 'staticfiles')  # noqa: F405

@@ -211,6 +211,61 @@ def scope_message(capabilities, company_id=None):
     ))
 
 
+def assumed_fields_message(assumed):
+    """Tell the model to disclose which fields it is proceeding on unasked.
+
+    ``assumed`` is field names only (:attr:`agent.intent.policy.Decision.assumed`)
+    -- Python knows the interpreter read these from context rather than being
+    told, but not what value the model itself will use for each one, so it
+    cannot write the disclosure sentence deterministically the way a card's
+    facts are written. What can be enforced deterministically is which fields
+    it is allowed to claim it assumed: exactly this list, no more and no fewer.
+    """
+    named = ', '.join(assumed)
+    return ChatMessage(role='system', content=(
+        f"You are proceeding without the user stating these explicitly this "
+        f"message: {named}. Somewhere in your reply, add one short line "
+        f"disclosing what you used for each, for example \"Assumed: "
+        f"{assumed[0]} = <the value you used>\". Name only the fields listed "
+        f"here -- do not claim to have assumed anything else, and do not add "
+        f"this line if none of these actually affected your answer."
+    ))
+
+
+def ask_field_message(field_name):
+    """Stop-and-ask, when :mod:`agent.intent.policy` ruled a field must be
+    resolved before anything else happens.
+
+    Paired in the loop with clearing ``offered`` to nothing, so this is a
+    second lock on the same door rather than the only one -- a model told
+    "do not call a tool" that is also handed no tool to call cannot do it by
+    mistake.
+    """
+    return ChatMessage(role='system', content=(
+        f"Before doing anything else, you need one thing from the user: "
+        f"{field_name}. You have NO tools on this message. Do not guess, do "
+        f"not assume a value for it, and do not describe what you would do "
+        f"once you had it. Ask one short, plain question about {field_name} "
+        f"and stop there."
+    ))
+
+
+def completion_note_message(missing_actions):
+    """This turn's own actions asked for more than the calls so far delivered.
+
+    Built from :func:`agent.evidence.completion.note_for` -- kept as a thin
+    wrapper rather than a second copy of the wording, the same split
+    :func:`ask_field_message` and :mod:`agent.intent.policy` keep between
+    "what to say" and "when to say it". Added once per turn
+    (:mod:`agent.loop` tracks that), never repeated round after round even if
+    the gap is still open by the final pass -- a model told the same thing
+    three times is not more likely to act on it the fourth.
+    """
+    from .evidence.completion import note_for
+
+    return ChatMessage(role='system', content=note_for(missing_actions))
+
+
 def no_tools_reason_message(reason):
     """Why the assistant has no abilities this turn, for the model to relay.
 

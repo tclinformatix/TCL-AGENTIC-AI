@@ -88,7 +88,11 @@ def execute(call, capabilities, context, budget):
             f"the result would have been. Tools you do have: {known}."
         )
 
-    if not capabilities.allows(name):
+    # A meta tool is never in `capabilities.allowed` by design (see
+    # ToolSpec.meta) -- `capabilities.allows` would always say no, and it
+    # would be wrong to. Nothing else here needs the distinction: a meta
+    # tool has no `requires`, is never `mutating`, and reaches no service.
+    if not spec.meta and not capabilities.allows(name):
         reason = capabilities.refusal_for(name)
         _, missing = capabilities.denied_spec(name)
         return ToolResult(

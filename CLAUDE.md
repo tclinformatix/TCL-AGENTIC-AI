@@ -772,6 +772,224 @@ measured worse.
 
 ---
 
+## 3h. Understanding a request
+
+Everything in §3c–§3g assumes the system already knows what the person is
+asking for. This section is about how it decides that, on `standard`/
+`advanced` tiers — `MINIMAL` never runs any of this and falls straight to the
+lexical router (`agent/tools/router.py`), because a small model cannot
+reliably produce JSON that matches a schema, and paying a whole extra round
+trip to watch it fail is worse than not asking.
+
+**One structured call, one pure boundary, one merge.** Three modules, each
+doing exactly one job:
+
+- `agent/intent/interpreter.py` — one model call that reads the message (plus
+  a short window of recent turns) and returns JSON: `mode`, `actions`,
+  `subject`, `entities`, `period`, `group_by`, `filters`, which fields were
+  `stated` vs `inferred`, an `unresolved` list of `{field, consequence}`,
+  `continues_work`, and `capability_hints`. It does not answer the question
+  and does not decide whether anything is allowed — the prompt says so
+  explicitly (`build_messages`), because both of those are this system's job,
+  never the model's.
+- `agent/intent/spec.py`'s `RequestSpec.from_dict` — the trust boundary. A
+  model's JSON is not data until this has checked it: an unknown key is
+  dropped, an enum value outside its set reverts to the field's safe default
+  (`mode='converse'`), a malformed entry inside a list is skipped. Nothing
+  here ever raises, and nothing here ever invents a value to fill a gap —
+  the cost of a bad reply is one field silently reading "unknown", never a
+  crash and never a best-effort guess dressed up as a real answer.
+- `agent/intent/policy.py`'s `decide(spec)` — turns `spec.unresolved` into one
+  `Decision`: at most one `ask_field` (the loop asks the user, nothing else
+  happens that round), a tuple of `assumed` field names (the model may state
+  what it assumed, and only those names — see `prompts.assumed_fields_message`),
+  and `blocked_write`. **The one rule that survives contact with a mutating
+  turn**: `consequence='assume'` is only honoured when `spec.mutating` is
+  false. A write that asked to assume a field is asked about it instead, same
+  as if the interpreter had said `ask` — the declared consequence and the
+  applied one are allowed to differ here, and only ever in the stricter
+  direction. A model does not get to assume its way into a write.
+
+**Both failure directions collapse to the same thing.** An interpreter call
+that times out, errors, or replies with something that is not the JSON asked
+for returns the same default `RequestSpec()` that `from_dict` returns for a
+non-dict payload — `mode='converse'`, nothing offered, nothing assumed. That
+symmetry is deliberate: a spec nobody can trust must behave exactly like no
+spec at all, never like a guess. The caller falls back to the router exactly
+as if interpretation had never run, and every one of those paths logs, because
+a silent fallback is indistinguishable from "the interpreter correctly found
+nothing to interpret", and those are very different things to know about a
+deployed model.
+
+**What carries between turns lives in `agent/work/state.py`, and it is one
+pure function.** `merge(state, spec, decision, ledger)` has no I/O, no Django
+import, no model — `conversations.models.WorkState` only holds the JSON it
+returns, and `agent.loop` is the only thing that loads or saves it. The rule
+that matters: `continues_work=False` starts over completely — a new subject
+inherits nothing, the same mistake the router's own continuity bonus
+documents for itself (a new topic wrongly picking up an old one's filters).
+`continues_work=True` applies a *delta*: a filter this turn actually named
+overrides what was there, anything unmentioned survives. `evidence_ids` is
+the one field that does not follow that rule — this turn's new ids are always
+appended, continuing or not, because a lookup just made is never something to
+discard just because the subject changed underneath it.
+
+**A live, caught failure mode worth knowing about**: carried context from one
+turn's tool call can pull a *different* turn's ambiguous follow-up toward the
+wrong tool. A conversation that asks a company-wide, location-scoped question
+("quick attendance check", answered by `attendance_today`) and then, in the
+same thread, asks something that should route to a self-scoped dataset ("how
+am I doing on attendance") has been observed — intermittently, not on every
+retry — to come back with `tools_offered=[]` and a reply that disclaims
+having the data at all, rather than asking for the missing field the way the
+identical phrasing does in a fresh conversation. This is exactly the class of
+risk `merge`'s own docstring names for `continues_work`, surfacing on a real
+`gpt-5.6-luna` turn rather than only in the abstract; not yet root-caused past
+"carried context, not the routing table itself, picks the tool" — treat as a
+`run_evals` candidate before attempting a fix, per §3e's own standing rule
+about measuring before changing a prompt.
+
+### Adding a self-scoped ("my own X") capability
+
+The HRM side already has more `SelfServiceProvider` subclasses
+(`dashboard/providers/self_service.py`, key prefix `me.`) than this project
+has wired into the AI — `me.summary`, `me.calendar`, `me.requests`,
+`me.org_graph`, `me.attendance`, `me.leave`, `me.pay_forecast`, `me.payslips`.
+Each is `per_employee = True` (which the base class enforces means
+`cache_ttl = None` — the analytics cache is keyed by company and location,
+not by user, so caching any of this would hand one employee another's data)
+and none takes an `employee_id`: the subject is always `self.context.employee`,
+resolved from the authenticated user, so there is no parameter for a request
+to tamper with. The mechanical pattern for wiring one in, established by
+`me.attendance`'s fix:
+
+1. Declare `ai_summary` (one sentence) and `ai_metrics` (a tuple of
+   `AIMetric`, top-level scalar fields only) on the existing provider.
+2. Add one `_DATASETS` entry in `agent/tools/catalog/datasets.py`.
+3. Write a **dedicated** formatter — never reuse a company-wide dataset's
+   formatter for a self-scoped one, even when the numbers would be right,
+   because the wording ("your attendance" vs "the 19 locations you can
+   access") is the actual bug being fixed, not just the routing.
+4. Extend `query_dataset`'s own description to name the new dataset
+   explicitly as the one to prefer for "my own X" phrasing, and add its
+   exclusion to the company-wide dataset's entry — the router's lexical
+   matching and the interpreter's tool choice both lean on that description
+   text more than on anything else, so it is the real lever, not a hidden one.
+5. Add the new phrases and check them against the full test suite before
+   calling it done — a bare word like `'my'` or `'requests'` can collide with
+   an existing trigger the way `'department'`/`'worst'` once did.
+
+`me.payslips` carries salary data and `me.pay_forecast` carries a full pricing
+breakdown (line items, rules in force, upcoming loan/advance recoveries) —
+both are strong candidates for the same fix, and both need the top-level-
+scalars-only discipline `facts.py` already applies: name the net figure,
+leave the nested detail to the tool's own prose.
+
+## 3i. Evidence
+
+§3d's `ClaimGate` answers "did the assistant claim work that did not happen".
+This section answers a narrower, later question: "does a *finished* reply's
+numbers match what this turn actually backed" — and, separately, "can a turn
+skip asking HRM/ERP the same question twice."
+
+**The record, twice, on purpose.** `agent/evidence/record.py`'s
+`EvidenceRecord` is a plain, frozen dataclass a tool handler returns on
+`ToolResult.evidence` — deliberately not the database row
+(`conversations.models.Evidence`), because a handler has no conversation, no
+message, and no reason to import Django; it knows what it asked and what came
+back, nothing about where this turn's row will live. `agent.loop` is the only
+thing that turns a record into a row, once the message it belongs to is
+known — mirroring `_store_interaction`'s existing pattern exactly
+(`_store_evidence`, same `@sync_to_async`). No message means nothing is
+written, not a crash; the one caller without a message is a test, and the
+real path always creates the assistant row first.
+
+**Identity is four fields, and all four must match exactly.**
+`provider` (the *source system's* dataset key, e.g. `'attendance.summary'`,
+matching `dashboard.core.provider.PROVIDERS` — not the AI tool name, because
+one tool like `query_dataset` speaks for many providers), `scope`,
+`period_start`, `period_end`. `agent/evidence/reuse.py`'s `find` requires
+every one of them to agree exactly with a new request before an old row may
+answer it — a row for three locations does not answer a request for one of
+them in either direction, and a period that merely overlaps is a different
+question, not the same one asked again. `is_fresh` treats
+`ttl_seconds is None` (the provider's own "never cache") as never fresh, not
+as "cache forever" — a value nothing was willing to cache once is not reused
+later just because a row for it happens to exist. Reuse is scoped to one
+conversation: a fact fetched for one person's turn is never reused for a
+different conversation, even the same person's, because access can have
+changed between them and this layer has no way to know that it has not.
+
+**Reuse is an optimisation, never a correctness requirement, and it is
+guarded like one.** Wherever it is called (`agent/tools/catalog/datasets.py`'s
+`_fetch`), the lookup sits in its own `try`, deliberately separate from the
+real fetch's — a failure in `reuse.find` (a bad `conversation_id`, no
+database in a unit test) must fall through to a real fetch exactly as if
+nothing had been cached, never surface as "this could not be looked up" the
+way an actual HRM outage does. This was a live-caught mistake the first time
+it shipped: sharing one `try` with the real call broke every test in the
+`SimpleTestCase`-based suite that supplies a fake `conversation_id` and no
+database, until the two blocks were split.
+
+**Completion checking is about the turn's own stated intent, not about
+whether an answer sounds complete.** `agent/evidence/completion.py`'s
+`missing(spec, calls_and_results)` compares `spec.actions` (what the
+interpreter said this turn was *for*) against what actually ran — richer than
+the ledger's own log, which drops `arguments` and cannot tell a compared call
+from a plain one. Only `compare` and `rank` are checked, because each has
+exactly one real producer today (`query_dataset`'s `compare=`/`group_by=`
+arguments landing as evidence). **`report` and `deliver` are deliberately
+absent**, and this is not an oversight — it shipped once, then was pulled in
+the same round after a live turn showed why: the interpreter tags an ordinary
+"how does this month compare to last" question with
+`actions=['query', 'compare', 'report']` readily enough that treating
+"report" as permanently missing (no `export_report` existed yet) made the
+loop tell the model "still missing: an exported report" on a turn nobody
+asked to export, and the model dutifully told the user the comparison was
+"incomplete" — correct about what does not exist, actively misleading about
+what was actually asked. Checking an action nothing can ever satisfy is worse
+than checking nothing, when the tagging that triggers it is not precise
+enough to trust. Re-enable each once Phase 6/7 give it a real producer worth
+gating on.
+
+**`FigureCheck` (`agent/grounding.py`) is shadow-only, and that is permanent,
+not a rollout stage.** It compares every number in a *finished* reply
+(after `gate.finish()`, never sentence by sentence during streaming) against
+every number this turn actually backed — evidence values/coverage, every
+tool's `for_user` text, every tool's `scope_note`, `capabilities.location_note()`,
+and the user's own message — normalised (percent signs and thousands
+separators dropped, sign dropped both sides, bare years and calendar-date
+spans excluded) with a rounding tolerance. It never blocks and never rewrites
+what already streamed; it only logs `Message.grounding['figures']`, behind
+`NEXORA_AI_FIGURE_GATE` (`'off'` by default). Two live bugs on the first real
+pass are worth knowing before touching this again: a false negative from a
+completion-check regression pulled in the same round (see above), and a false
+positive on a real, correct figure ("your 19 permitted locations") that
+`collect_known_values` had not accounted for — it reaches the model through
+`location_note`/`scope_note`, neither of which is a tool's `for_user` text,
+the only source the first version collected. Both are fixed and covered by
+regression tests now; the lesson generalises — a figure a person will read as
+"backed by evidence" can arrive in this system through more paths than the
+evidence table itself, and this class' known-values collection has to be
+widened whenever a new one is found, not treated as closed.
+
+**`facts` (`agent/evidence/facts.py`) is deliberately generic across every
+dataset, and that is the whole design.** It reads back only top-level scalars
+from `EvidenceRecord.values` — no per-provider knowledge, on purpose, because
+teaching it one dataset's shape would duplicate the per-dataset formatters
+`agent.tools.catalog.datasets` already has. A nested dict or a list is
+exactly what a dataset's own formatter already turns into prose or a
+findings-panel row; repeating it here as an unlabelled number would be noise,
+not a fact. Behind `NEXORA_AI_FACTS_BLOCK` (`'off'` by default,
+**independent** of `NEXORA_AI_INTERPRETER` — flipping the interpreter on must
+never, by itself, start sending data to the frontend). The "Assumed: ..."
+line next to it is field *names* only (`decision.assumed`) — Python does not
+yet know the *value* the model used for each; a true "Assumed: field = value"
+line needs the interpreter/policy layer to carry resolved values, not just
+names, and that is unbuilt.
+
+---
+
 ## 4. Conversation storage
 
 Long-lived sessions without unbounded growth in the database or the prompt:

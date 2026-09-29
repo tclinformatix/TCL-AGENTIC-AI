@@ -188,6 +188,67 @@ class ToolSpec:
     #: relevance and never safety.
     reads_documents: bool = False
 
+    #: Is this a tool *about* the assistant's own abilities, not about HRM or
+    #: ERP data? So far, only ``find_capability``
+    #: (:mod:`agent.tools.catalog.discovery`).
+    #:
+    #: A meta tool is deliberately kept out of ``Capabilities.allowed`` --
+    #: see :func:`agent.capabilities.resolve` -- because that list is also
+    #: "what this person may ask for", read out to them and counted to decide
+    #: whether they hold *anything*. A tool with ``requires=()`` that skipped
+    #: that exclusion made every caller, including one with no HRM
+    #: permissions at all, appear to hold an ability -- which is a real
+    #: regression this flag exists to prevent, not a hypothetical one. The
+    #: executor still runs it for anyone (see ``execute``'s own check), since
+    #: there is nothing to gate: searching what you may already do is not
+    #: itself a use of any of it.
+    meta: bool = False
+
+    # -- op metadata, for a write whose outcome after a timeout is unknown ---
+    #
+    # Phase 6 (docs/claude-tasks/ai-request-understanding/architecture.md):
+    # today, a 5xx or a timeout on a confirmed write is reported as
+    # "that did not go through", which is a guess -- `ServiceClient` never
+    # retries a POST precisely because HRM may have applied it before the
+    # response was lost, and guessing wrong in either direction is a real
+    # failure: telling someone their leave was not submitted when it was
+    # means they submit it twice; telling them it was submitted when it
+    # was not means a gap nobody catches. All four fields below are optional
+    # and additive -- nothing declares them yet, and a mutating tool that
+    # does not is reported exactly as it always has been.
+
+    #: What changes, in the user's language -- "creates one leave request",
+    #: "marks a payroll run as paid". Not consulted by any code path yet;
+    #: recorded on the declaration because it is a property of the write
+    #: itself, the same reason ``summary`` lives here rather than beside the
+    #: prompt that explains it.
+    effects: tuple = ()
+
+    #: ``idempotency_key(arguments: dict) -> str``, or ``None``. A stable
+    #: string identifying *this* write -- not this HTTP call -- so a repeat
+    #: after a lost response can be told apart from a second, deliberate one.
+    #: Only meaningful together with ``verify``; unused otherwise.
+    idempotency_key: callable = None
+
+    #: Can a person undo this from Nexora themselves (cancel a submitted
+    #: leave request) as opposed to needing an administrator or a database
+    #: fix (a payroll run already disbursed)? Informational for now -- see
+    #: the module docstring's list of what is not yet built.
+    reversible: bool = False
+
+    #: ``verify(arguments: dict, context: ToolContext) -> ToolResult | None``
+    #:
+    #: Called from :mod:`agent.tools.confirmed` only, and only after a write's
+    #: own call came back ambiguous (a timeout, or HRM's own 5xx) -- never on
+    #: a clean success or a clean 4xx refusal, both of which already have a
+    #: real answer. Its job is to look at whatever record the write would
+    #: have produced (an idempotency key, a natural lookup) and say what
+    #: actually happened: a completed ``ToolResult`` if it can tell, or
+    #: ``None`` if it genuinely cannot -- which keeps today's honest "that did
+    #: not go through" wording rather than inventing a status. A tool with no
+    #: ``verify`` gets no second look, exactly today's behaviour.
+    verify: callable = None
+
     def definition(self, verbose=True):
         """The tool as the model sees it.
 
@@ -234,6 +295,14 @@ class ToolContext:
     #: a handler must never consult it to decide whether it *may* do something,
     #: which is settled before it runs.
     budget: object = None
+
+    #: :class:`~agent.capabilities.Capabilities`, for the one handler that
+    #: needs to know the caller's own permitted tool list rather than a
+    #: single service's data -- ``find_capability``
+    #: (:mod:`agent.tools.catalog.discovery`). ``None`` for every other
+    #: handler; not scoped or filtered further here, because a search over
+    #: what someone may already use is not itself a use of any of it.
+    capabilities: object = None
 
 
 _REGISTRY = {}

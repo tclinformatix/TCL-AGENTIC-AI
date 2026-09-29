@@ -564,3 +564,145 @@ class AgentRun(models.Model):
 
     def __str__(self):
         return f'AgentRun {self.id} ({self.status})'
+
+
+class WorkState(models.Model):
+    """What this conversation is currently working on, across turns.
+
+    One row per conversation -- the primary key *is* the conversation's, so
+    "load the state" is never a query that can return more than one answer.
+    Written and read by :mod:`agent.work.state`, which owns the shape of
+    ``state`` and is the only code that should be reading its keys; this
+    model exists to hold it, not to know what is in it.
+
+    A single ``JSONField`` rather than one column per concern (outcome,
+    filters, pending question, ...) because the shape is still moving --
+    Phase 3 adds resolved entity ids, Phase 4 adds evidence ids -- and a
+    migration per new key would make this model the most-touched file in the
+    whole effort for a set of fields nothing but :mod:`agent.work.state` ever
+    reads directly. ``Message.grounding`` made the same call for the same
+    reason; see its comment in this file.
+
+    Deleted with the conversation it belongs to: this is working memory for
+    an in-progress thread, not a record anyone needs once the thread itself
+    is gone.
+    """
+
+    conversation = models.OneToOneField(
+        Conversation, on_delete=models.CASCADE, primary_key=True,
+        related_name='work_state',
+    )
+    state = models.JSONField(default=dict, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f'WorkState for {self.conversation_id}'
+
+
+class Evidence(models.Model):
+    """One real lookup, kept so a later turn can point back at what it saw.
+
+    This is the record :mod:`agent.grounding`'s Phase 5 ``FigureCheck`` will
+    check a sentence's numbers against, and what :mod:`agent.evidence.reuse`
+    consults before letting a tool ask HRM or ERP the same question twice. It
+    holds the *structured* answer -- ``values``, with units, not prose -- kept
+    apart from ``ToolResult.text``/``Message.blocks['findings']`` for the same
+    reason ``Message.grounding`` is apart from ``Message.content``: this is a
+    record for the machinery, not something rendered verbatim.
+
+    A row is written once, by :mod:`agent.loop` after a tool call returns
+    :attr:`agent.tools.results.ToolResult.evidence`, and never updated --
+    ``retrieved_at`` is exactly when this process asked, so a later row is
+    always the newer answer, never a correction of an old one in place.
+
+    ``scope``, ``provider``, ``period_start`` and ``period_end`` together are
+    the *identity* :func:`agent.evidence.reuse.find` matches on. All four must
+    agree exactly with a new request before an old row may answer it -- a
+    wider or narrower scope, or a period that merely overlaps, is a different
+    question, not the same one asked again.
+
+    Deleted with the conversation it belongs to, exactly like
+    :class:`WorkState`: this is what one thread was told, not a company-wide
+    fact table another conversation could borrow from.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    conversation = models.ForeignKey(
+        Conversation, on_delete=models.CASCADE, related_name='evidence',
+    )
+    # The assistant turn this was fetched for, so a reopened thread can trace
+    # a figure back to the exact bubble that reported it.
+    message = models.ForeignKey(
+        Message, on_delete=models.CASCADE, related_name='evidence',
+    )
+
+    # Where this came from. `service` is 'hrm' or 'erp'; `provider` is the
+    # dataset/provider key the source system itself uses (e.g.
+    # 'attendance.summary', matching `dashboard.core.provider.PROVIDERS`'s
+    # keys one-for-one) -- kept apart from `tool_name` because one AI tool
+    # (`query_dataset`) speaks for many providers, and reuse matches on the
+    # provider actually queried, not the tool that happened to ask.
+    service = models.CharField(max_length=16, blank=True)
+    provider = models.CharField(max_length=64, blank=True, db_index=True)
+    tool_name = models.CharField(max_length=64, blank=True)
+
+    # What was actually sent, after the executor's own cleaning and scoping --
+    # not what the model typed. Read back rather than re-derived, so auditing
+    # this row never has to reconstruct the call from context.
+    params = models.JSONField(default=dict, blank=True)
+
+    # Company/location scope this answer covers, plus whatever filters the
+    # provider itself applied (its own `filters_applied`). Structured, not a
+    # sentence, because `evidence.reuse.find` compares it by equality.
+    scope = models.JSONField(default=dict, blank=True)
+
+    period_start = models.DateField(null=True, blank=True)
+    period_end = models.DateField(null=True, blank=True)
+
+    # `retrieved_at` is when this row was written here (auto); `computed_at`
+    # is when the source service actually computed the figure, copied from
+    # its own freshness envelope (`dashboard.core.provider.AnalyticsProvider.
+    # _envelope`'s `computed_at`, or ERP's equivalent). A cache hit means the
+    # two differ by more than a few seconds -- that gap is the whole reason
+    # both exist rather than one.
+    retrieved_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    computed_at = models.DateTimeField(null=True, blank=True)
+
+    # The provider's own `cache_ttl` at the moment this was fetched, copied
+    # rather than looked up again later: a provider's ttl can change on
+    # deploy, and reuse must judge a row by the freshness rule that was true
+    # when it was written. `None` means the provider never caches
+    # (`cache_ttl = None` on the HRM/ERP side means "never cache"), so
+    # `evidence.reuse.find` never treats a `None`-ttl row as still good,
+    # however recently it was retrieved.
+    ttl_seconds = models.IntegerField(null=True, blank=True)
+
+    # Reserved for the day a provider's metric definitions change under a
+    # dataset name that stays the same. Not read by anything yet.
+    metric_version = models.CharField(max_length=32, blank=True)
+
+    # The structured numbers this evidence actually asserts, with units, kept
+    # apart from the tool's rendered prose so a later sentence's numbers can
+    # be checked against this rather than against text.
+    values = models.JSONField(default=dict, blank=True)
+    coverage = models.JSONField(null=True, blank=True)
+
+    # ids (as strings) of other Evidence rows this one was computed from -- a
+    # comparison's delta derived from two raw lookups, say. Empty for a plain
+    # lookup.
+    derived_from = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        ordering = ['-retrieved_at']
+        indexes = [
+            # `evidence.reuse.find`'s exact query: one conversation's rows for
+            # one provider and period, newest first, so a match is found (or
+            # ruled out) without scanning the whole conversation's evidence.
+            models.Index(
+                fields=['conversation', 'provider', 'period_start', 'period_end'],
+                name='evidence_reuse_lookup',
+            ),
+        ]
+
+    def __str__(self):
+        return f'Evidence({self.provider}) for {self.conversation_id}'

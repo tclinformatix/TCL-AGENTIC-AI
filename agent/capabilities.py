@@ -186,6 +186,11 @@ def resolve(access, specs=None, budget=None):
     allow_proposals = getattr(budget, 'allow_proposals', True) if budget else True
 
     for spec in (specs if specs is not None else all_specs()):
+        if spec.meta:
+            # Never in `allowed` or `denied` -- see ToolSpec.meta. A caller
+            # that wants it reaches it directly (agent.loop), not through
+            # this permission list.
+            continue
         if spec.mutating:
             confirmed = spec.confirm == Confirm.ALWAYS
             permitted = allow_proposals if confirmed else allow_direct

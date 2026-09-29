@@ -49,15 +49,28 @@ from django.conf import settings
 from authentication.access_client import AccessUnavailable, snapshot_for
 
 from . import prompts
-from .budget import budget_for
+from .budget import Tier, budget_for
 from .capabilities import resolve
 from .context import build_messages, carried_findings, proposed_cards
-from .grounding import ClaimGate, TurnLedger
+from .evidence import completion
+from .evidence.facts import build_facts
+from .grounding import ClaimGate, FigureCheck, TurnLedger, collect_known_values
+from .intent import policy
+from .intent.interpreter import interpret
 from .providers import StreamChunk
 from .tools import router
 from .tools.executor import execute
-from .tools.registry import ToolContext, tool_definitions
-from .tools.results import Status
+from .tools.registry import ToolContext, get_tool, tool_definitions
+from .tools.results import Status, refused
+from .work.state import empty as empty_work_state
+from .work.state import merge as merge_work_state
+
+#: How many prior turns the interpreter is shown, as (role, text) pairs.
+#: Enough to judge "continues_work" and an elliptical follow-up against,
+#: deliberately far short of the full history this turn's prompt carries --
+#: the interpreter is answering "what is this message about", not
+#: summarising the thread.
+_INTERPRETER_CONTEXT_TURNS = 5
 
 logger = logging.getLogger('nexora_ai.agent')
 
@@ -121,6 +134,12 @@ class AgentLoop:
 
         capabilities = None
         offered = []
+        #: Set only when NEXORA_AI_INTERPRETER != 'off' and access resolved --
+        #: read again at the end of the turn to persist WorkState. See there
+        #: for why that happens after the loop rather than here.
+        spec = None
+        decision = None
+        interpreter_mode = 'off'
         if access is not None:
             capabilities = resolve(access, budget=self.budget)
             message_text = history[-1].content if history else ''
@@ -137,6 +156,77 @@ class AgentLoop:
                 # "250000000" answers a question; it does not start a subject.
                 offered_last=offered_last,
             )
+
+            # Same small-talk short-circuit router.select applies to itself,
+            # repeated here rather than reused, because it is a one-line
+            # condition and the alternative is router.select returning a
+            # flag on every call for the one caller that needs it. A greeting
+            # must get no tools at all, meta tool included -- see
+            # agent.tools.router's module docstring on why a model handed
+            # anything at all calls it.
+            is_small_talk = not attachments and router.is_small_talk(message_text)
+
+            interpreter_mode = getattr(settings, 'NEXORA_AI_INTERPRETER', 'off')
+            if interpreter_mode != 'off':
+                # Shadow: computed and logged to the ledger, never consulted
+                # for `offered`, the prompt, or the reply. See
+                # nexora_ai/settings/base.py's comment on this setting.
+                spec = await interpret(
+                    self.provider, self.budget, message_text, capabilities.allowed,
+                    recent_turns=[
+                        (m.role, m.content) for m in history[-(_INTERPRETER_CONTEXT_TURNS + 1):-1]
+                    ],
+                )
+                decision = policy.decide(spec)
+                ledger.interpret({
+                    'mode': spec.mode,
+                    'actions': list(spec.actions),
+                    'capability_hints': list(spec.capability_hints),
+                    'ask_field': decision.ask_field,
+                    'assumed': list(decision.assumed),
+                    'blocked_write': decision.blocked_write,
+                    'dropped': list(spec.dropped),
+                })
+
+                if interpreter_mode == 'on' and decision.ask_field:
+                    # policy.decide's "at most one question a turn, and
+                    # nothing else runs until it's answered" -- enforced here,
+                    # not just requested in the prompt (see
+                    # prompts.ask_field_message). No tool at all this turn,
+                    # meta tool included: a model with nothing to call cannot
+                    # guess its way around the question by mistake.
+                    offered = []
+                elif interpreter_mode == 'on' and not is_small_talk and (
+                        spec.mode != 'converse' or spec.actions):
+                    # Only on a turn that actually asked for something --
+                    # `spec.mode not in ('converse',) or spec.actions`. A
+                    # `converse` turn with no actions can still carry a
+                    # `capability_hints` guess (a continuity read on
+                    # "thanks!" -> `leave_balance`), and unioning that in
+                    # unconditionally would re-offer a tool on a reply that
+                    # isn't asking for anything -- exactly what
+                    # router.is_small_talk and find_capability's own gate
+                    # below both exist to prevent. See progress.md's
+                    # shadow-mode review note for where this design came from.
+                    already_offered = {s.name for s in offered}
+                    hinted = [
+                        capabilities.spec(name) for name in spec.capability_hints
+                        if name not in already_offered and capabilities.spec(name)
+                    ]
+                    if hinted:
+                        offered = [*offered, *hinted]
+
+            if (not is_small_talk
+                    and not (interpreter_mode == 'on' and decision is not None and decision.ask_field)
+                    and getattr(settings, 'NEXORA_AI_FIND_CAPABILITY', 'off') == 'on'
+                    and self.budget.tier != Tier.MINIMAL):
+                # A meta tool, never a router match (no triggers/phrases) and
+                # never in `capabilities.allowed` (see ToolSpec.meta), so it
+                # has to be added here explicitly rather than earned by score.
+                meta_tool = get_tool('find_capability')
+                if meta_tool is not None and meta_tool.name not in {s.name for s in offered}:
+                    offered = [*offered, meta_tool]
+
             ledger.offer(offered)
 
         carried = carried_findings(history)
@@ -149,6 +239,7 @@ class AgentLoop:
         messages = self._build_prompt(
             history, attachments, profile, capabilities, offered, access_error,
             [block for block in (carried, cards) if block is not None],
+            decision=decision if interpreter_mode == 'on' else None,
         )
 
         gate = ClaimGate(ledger, capabilities)
@@ -158,12 +249,23 @@ class AgentLoop:
             conversation_id=str(self.conversation.id),
             access=access,
             company_reference_id=getattr(self.user, 'company_reference_id', None),
+            capabilities=capabilities,
         )
 
         usage = None
         definitions = tool_definitions(
             offered, verbose=self.budget.verbose_tool_descriptions
         )
+
+        # Phase 5's completion check: did this turn's own `spec.actions`
+        # actually get satisfied, not just attempted. `(call, result)` pairs
+        # for every call made so far, cumulative across rounds -- richer than
+        # `ledger.entries`, which drops `arguments` and cannot tell a compared
+        # call from a plain one. Only meaningful once the interpreter is
+        # actually deciding this turn's actions; `spec is None` (interpreter
+        # off, or off this tier) means there is nothing to check against.
+        turn_calls_and_results = []
+        completion_note_added = False
 
         for step in range(self.budget.max_steps + 1):
             # The final pass carries no tools, so the model has nothing to do
@@ -220,10 +322,61 @@ class AgentLoop:
                         self.conversation.id, self.provider.name,
                         self.provider.model,
                     )
-                result = await sync_to_async(execute)(
-                    call, capabilities, context, self.budget
-                )
+                called_spec = get_tool(call.get('name') or '')
+                if (interpreter_mode == 'on' and decision is not None
+                        and decision.blocked_write
+                        and called_spec is not None and called_spec.mutating):
+                    # `must_resolve_before_write`, upheld: a write is never
+                    # previewed or confirmed while the turn still owes an
+                    # answer to a question about it. This is the backstop for
+                    # exactly the case `ambiguous_cancellation_with_no_id`
+                    # names -- a model that goes ahead and calls the tool
+                    # anyway, guessing at the missing field, rather than
+                    # asking first. Refused here, before the executor's own
+                    # checks run, so nothing this specific to that field is
+                    # even attempted.
+                    result = refused(
+                        "Part of this request is still unresolved and it "
+                        "would change something. Do not call this tool yet "
+                        "-- ask the user the missing question first.",
+                        service=called_spec.service, mutating=True,
+                    )
+                else:
+                    result = await sync_to_async(execute)(
+                        call, capabilities, context, self.budget
+                    )
                 ledger.record(call.get('name') or '?', result)
+                turn_calls_and_results.append((call, result))
+                if result.evidence and message is not None:
+                    # A row needs a message to be attached to. `message` is
+                    # only absent when a caller drives the loop without one
+                    # (today, only tests) -- production always supplies the
+                    # row `_create_assistant_message` made before this turn
+                    # started. There is nowhere else this evidence could live,
+                    # so it is dropped rather than written orphaned.
+                    ledger.evidence_ids.extend(
+                        await self._store_evidence(result.evidence, message)
+                    )
+
+                if call.get('name') == 'find_capability' and result.status == Status.OK:
+                    # A match becomes callable for the rest of this turn --
+                    # rebuilding `definitions` is what makes the *next*
+                    # round's `step_tools` include it. Always a subset of
+                    # `capabilities.allowed`: `find_capability`'s own search
+                    # (agent/tools/catalog/discovery.py) only ever matches
+                    # against what this caller may use, so nothing is added
+                    # here that the executor would refuse anyway.
+                    matched_names = (result.data or {}).get('tool_matches') or ()
+                    already_offered = {s.name for s in offered}
+                    newly_offered = [
+                        capabilities.spec(name) for name in matched_names
+                        if name not in already_offered and capabilities.spec(name)
+                    ]
+                    if newly_offered:
+                        offered = [*offered, *newly_offered]
+                        definitions = tool_definitions(
+                            offered, verbose=self.budget.verbose_tool_descriptions
+                        )
 
                 # One condition, used twice on purpose: the model is told the
                 # rows are on screen exactly when they actually are.
@@ -282,8 +435,68 @@ class AgentLoop:
                         continue
                     proposals.append(stored)
 
+            if (interpreter_mode == 'on' and spec is not None and spec.actions
+                    and not completion_note_added):
+                # Checked after every round, not just once, because a
+                # comparison satisfied in round two must not still read as
+                # missing -- but the note itself is added at most once: a
+                # model told the same thing three times is not more likely to
+                # act on it the fourth. Left in place for the final, toolless
+                # pass too (see completion.py's docstring): even there, it is
+                # what turns a confidently wrong "done" into an honestly
+                # incomplete answer.
+                still_missing = completion.missing(spec, turn_calls_and_results)
+                if still_missing:
+                    messages.append(prompts.completion_note_message(still_missing))
+                    completion_note_added = True
+
+        if interpreter_mode == 'on' and spec is not None and spec.actions:
+            # The turn's final word on completeness, for measurement --
+            # separate from the mid-turn note above, which only ever fires
+            # once and may be stale by the time the turn actually ends.
+            ledger.complete(completion.missing(spec, turn_calls_and_results))
+
         for piece in gate.finish():
             yield {'event': 'delta', 'data': {'text': piece}}
+
+        if getattr(settings, 'NEXORA_AI_FIGURE_GATE', 'off') != 'off':
+            # After gate.finish(), never before -- gate.emitted is only
+            # complete once any tail text and correction have been flushed
+            # into it. Shadow only: this logs and never changes `gate.emitted`
+            # or anything that was already streamed to the user.
+            user_text = history[-1].content if history else ''
+            # "19 locations including ..." is real and correct, and reaches
+            # the model two different ways neither of which is a tool's own
+            # data: `capabilities.location_note` (agent/capabilities.py),
+            # rendered into the system prompt by `prompts.scope_message`, and
+            # `ToolResult.scope_note`, a per-call note the executor's own
+            # scoping (`agent.tools.executor._apply_scope`) sets when it
+            # narrows a Scope.LOCATION call. Missing both is how this turn's
+            # first two real live checks each caught their own false
+            # positive -- the count is Python-computed and true, just never
+            # printed by a tool the way `for_user` text is.
+            location_note = (
+                capabilities.location_note(getattr(self.user, 'company_reference_id', None))
+                if capabilities is not None else ''
+            )
+            known_values = collect_known_values(
+                texts=[
+                    user_text, location_note,
+                    *(result.for_user for _, result in turn_calls_and_results if result.for_user),
+                    *(result.scope_note for _, result in turn_calls_and_results if result.scope_note),
+                ],
+                evidence=[
+                    record for _, result in turn_calls_and_results
+                    for record in result.evidence
+                ],
+            )
+            unsupported = FigureCheck(known_values).unsupported(gate.emitted)
+            ledger.figures = {'unsupported': list(unsupported)}
+            if unsupported:
+                logger.info(
+                    "FigureCheck (shadow): unsupported figures %s in %s",
+                    unsupported, self.conversation.id,
+                )
 
         if capabilities is not None:
             logger.info(
@@ -319,6 +532,24 @@ class AgentLoop:
         if deduped:
             yield {'event': 'references', 'data': {'items': deduped}}
 
+        # The turn's own numbers, read back out of evidence rather than out of
+        # the model's retelling -- see agent.evidence.facts's docstring for
+        # why this is deliberately generic across every dataset. 'off' by
+        # default: see NEXORA_AI_FACTS_BLOCK in nexora_ai/settings/base.py.
+        facts = []
+        assumed = []
+        if getattr(settings, 'NEXORA_AI_FACTS_BLOCK', 'off') != 'off':
+            facts = build_facts([
+                record for _, result in turn_calls_and_results
+                for record in result.evidence
+            ])
+            if decision is not None and decision.assumed:
+                assumed = list(decision.assumed)
+            if facts:
+                yield {'event': 'facts', 'data': {'items': facts}}
+            if assumed:
+                yield {'event': 'assumed', 'data': {'fields': assumed}}
+
         # References only. A card's *current* state -- still open, answered,
         # expired -- lives on the PendingInteraction row and is serialised from
         # there, because a copy frozen into the message at streaming time would
@@ -340,6 +571,20 @@ class AgentLoop:
             # everything about it is polled from the server, so the last one
             # is as good as the first and a list would only be ambiguous.
             blocks['boq_ingest'] = ingest_blocks[-1]
+        if facts:
+            blocks['facts'] = facts
+        if assumed:
+            blocks['assumed'] = assumed
+
+        if spec is not None:
+            # After the tool loop, not before it: `ledger` only has this
+            # turn's completed steps once the loop above has run, and
+            # `agent.work.state.merge` reads them. Persisting in shadow mode
+            # too is deliberate -- it costs one row per turn and means the
+            # state a real 'on' turn would have inherited is not a blank
+            # slate the day the flag flips.
+            previous = await self._load_work_state()
+            await self._save_work_state(merge_work_state(previous, spec, decision, ledger))
 
         yield {'event': 'result', 'data': TurnResult(
             text=gate.emitted,
@@ -395,8 +640,24 @@ class AgentLoop:
             })
         return described
 
+    @sync_to_async
+    def _load_work_state(self):
+        """This conversation's carried state, or an empty one on its first turn."""
+        from conversations.models import WorkState
+
+        row = WorkState.objects.filter(conversation=self.conversation).first()
+        return row.state if row else empty_work_state()
+
+    @sync_to_async
+    def _save_work_state(self, state):
+        from conversations.models import WorkState
+
+        WorkState.objects.update_or_create(
+            conversation=self.conversation, defaults={'state': state},
+        )
+
     def _build_prompt(self, history, attachments, profile, capabilities,
-                      offered, access_error, carried=None):
+                      offered, access_error, carried=None, decision=None):
         messages = build_messages(
             history, attachments,
             conversation=self.conversation,
@@ -422,10 +683,53 @@ class AgentLoop:
         if scope:
             blocks.append(scope)
 
+        if decision is not None and decision.ask_field:
+            # Takes precedence over disclosing an assumption: `policy.decide`
+            # only ever produces both together when they concern different
+            # fields, and the turn is stopping to ask regardless, so there is
+            # nothing yet to have used an assumed value *for*.
+            blocks.append(prompts.ask_field_message(decision.ask_field))
+        elif decision is not None and decision.assumed:
+            blocks.append(prompts.assumed_fields_message(decision.assumed))
+
         for offset, block in enumerate(blocks):
             messages.insert(insert_at + offset, block)
 
         return messages
+
+    @sync_to_async
+    def _store_evidence(self, records, message):
+        """Persist this call's :class:`~agent.evidence.record.EvidenceRecord`
+        rows as :class:`conversations.models.Evidence`, tied to the message
+        that is filling in.
+
+        Returns the ids written, as strings, so the caller can fold them into
+        :meth:`agent.work.state.merge`'s ``evidence_ids`` without a second
+        query for what was just created.
+        """
+        from conversations.models import Evidence
+
+        ids = []
+        for record in records:
+            row = Evidence.objects.create(
+                conversation=self.conversation,
+                message=message,
+                service=record.service,
+                provider=record.provider,
+                tool_name=record.tool_name,
+                params=record.params,
+                scope=record.scope,
+                period_start=record.period_start,
+                period_end=record.period_end,
+                computed_at=record.computed_at,
+                ttl_seconds=record.ttl_seconds,
+                metric_version=record.metric_version,
+                values=record.values,
+                coverage=record.coverage,
+                derived_from=list(record.derived_from),
+            )
+            ids.append(str(row.id))
+        return ids
 
     @sync_to_async
     def _store_interaction(self, interaction, message=None):
