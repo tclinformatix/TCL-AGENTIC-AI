@@ -12,15 +12,39 @@ import threading
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.exceptions import ConnectTimeoutError, MaxRetryError, NewConnectionError
+from urllib3.util.retry import Retry
 
 _local = threading.local()
+
+
+class _RetryRefusedConnect(Retry):
+    """Retry a connect that was refused, never one that timed out.
+
+    A refused connect costs nothing and is what a peer mid-restart looks like;
+    retrying a timed-out one would multiply the caller's timeout.
+    """
+
+    def increment(self, method=None, url=None, response=None, error=None,
+                  _pool=None, _stacktrace=None):
+        # NewConnectionError subclasses ConnectTimeoutError, so test it first.
+        if isinstance(error, ConnectTimeoutError) and not isinstance(error, NewConnectionError):
+            raise MaxRetryError(_pool, url, error) from error
+        return super().increment(method, url, response, error, _pool, _stacktrace)
+
+
+# Covers a peer's dev-server autoreload (~5s). The request was never sent, so
+# retrying is safe for POST; read errors are re-raised untouched (read=False).
+_RETRY = _RetryRefusedConnect(
+    total=None, connect=4, read=False, status=0, other=0, backoff_factor=0.5,
+)
 
 
 def get_session():
     session = getattr(_local, 'session', None)
     if session is None:
         session = requests.Session()
-        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
+        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8, max_retries=_RETRY)
         session.mount('http://', adapter)
         session.mount('https://', adapter)
         _local.session = session

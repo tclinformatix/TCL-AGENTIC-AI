@@ -38,6 +38,8 @@ CACHES = {
         'LOCATION': _REDIS_URL,
         'OPTIONS': {
             'CLIENT_CLASS': 'django_redis.client.DefaultClient',
+            'SOCKET_CONNECT_TIMEOUT': 2,
+            'SOCKET_TIMEOUT': 2,
             # A Redis that is down must not turn every request into a 500. Token
             # validation falls back to asking HRM directly, which is slower but
             # correct; the alternative is a total outage over a cache.
