@@ -190,9 +190,20 @@ BUDGETS = {
     ),
     Tier.ADVANCED: Budget(
         Tier.ADVANCED,
-        max_tools=20,
-        max_steps=6,
-        tool_result_chars=8000,
+        # Every tool the person is permitted, in practice. The lexical router
+        # narrows by matching words, and a frontier model reading the whole
+        # catalogue chooses better than word-matching does: "give all the
+        # location name" matched one attendance tool and nothing that could
+        # answer it. Narrowing stays for the smaller tiers, which need it.
+        max_tools=48,
+        # Eight rounds: find the project, find the BOQ, find the line, look up
+        # the catalogue, then the write's preview -- a budget request is five
+        # reads deep before anything is proposed, and six left no slack for a
+        # corrected call after a refusal.
+        max_steps=8,
+        # A whole BOQ or a company's locations, listed. At 8,000 a sixty-line
+        # BOQ was cut mid-list and the model was left to say "and more".
+        tool_result_chars=24000,
         verbose_tool_descriptions=True,
         parallel_tool_calls=True,
         # Still false. A frontier model is better at knowing *what* to do, which
@@ -220,7 +231,7 @@ MODEL_TIERS = (
     # Frontier hosted models.
     (Tier.ADVANCED, (
         'claude-opus', 'claude-sonnet', 'claude-fable', 'claude-3-5-sonnet',
-        'claude-3-7-sonnet', 'gpt-4o', 'gpt-4.1', 'gpt-5', 'o3', 'o4-mini',
+        'claude-3-7-sonnet', 'gpt-4o', 'gpt-4.1', 'gpt-5', 'gpt-6', 'o3', 'o4-mini',
         'gemini-1.5-pro', 'gemini-2', 'deepseek-v3', 'deepseek-r1',
     )),
     # Small hosted models and strong mid-size local ones.

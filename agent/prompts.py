@@ -75,7 +75,8 @@ HONESTY_CONTRACT = (
     "6. Write plain prose. No Markdown: no **bold**, no ## headings, no "
     "bullet lists, no tables, no backticks. Your reply is shown as plain "
     "text, so any symbol you type for formatting is read by the user as a "
-    "symbol."
+    "symbol. When the user asks for a list, put one item on each line with "
+    "no bullet symbol in front."
 )
 
 #: The short form, for a small model. Same rules, fewer words to lose track of.
@@ -205,9 +206,37 @@ def scope_message(capabilities, company_id=None):
 
     return ChatMessage(role='system', content=(
         f"This user can only see data for: {note}. Every figure you report "
-        f"covers those locations and no others. When you give a total or an "
-        f"average, say which locations it covers. Never imply a number is "
-        f"company-wide when it is not."
+        f"covers those locations and no others. When you give a figure added "
+        f"up across people or sites -- a headcount, an attendance or payroll "
+        f"total, an average -- say which locations it covers. Do not mention "
+        f"locations when the answer is about one record: one employee, one "
+        f"request, one BOQ or budget. Never imply a number is company-wide "
+        f"when it is not."
+    ))
+
+
+def companies_message(access, own_company_id=None):
+    """Which companies this person works across, or ``None`` for just one.
+
+    Without it the assistant could not answer "which companies do I have
+    access to", and -- worse -- did not know that "Madina" in "the headcount
+    of Madina" was a company at all, so it answered for the user's own and
+    said nothing about the difference.
+    """
+    companies = [c for c in (getattr(access, 'companies', None) or ()) if c.get('name')]
+    if len(companies) < 2:
+        return None
+
+    own = next((c for c in companies if str(c.get('id')) == str(own_company_id)), None)
+    names = ', '.join(
+        f"{c['name']} (their own)" if c is own else str(c['name']) for c in companies
+    )
+    return ChatMessage(role='system', content=(
+        f"This user has access to {len(companies)} companies: {names}. Answer "
+        f"for their own company unless their message names another. When it "
+        f"names one of the others -- in full or in part -- pass that name in "
+        f"the tool's company argument; when a name fits more than one of "
+        f"them, ask which. If asked which companies they can see, list these."
     ))
 
 
@@ -236,17 +265,20 @@ def ask_field_message(field_name):
     """Stop-and-ask, when :mod:`agent.intent.policy` ruled a field must be
     resolved before anything else happens.
 
-    Paired in the loop with clearing ``offered`` to nothing, so this is a
-    second lock on the same door rather than the only one -- a model told
-    "do not call a tool" that is also handed no tool to call cannot do it by
-    mistake.
+    A check, not a lock. This used to be paired with handing the model no
+    tools at all, and the guess that a field was missing was wrong often
+    enough that ordinary mid-conversation requests were answered with "that
+    tool isn't available right now". The tools stay; the model is asked to
+    look for the detail before asking for it, and never to invent it.
     """
     return ChatMessage(role='system', content=(
-        f"Before doing anything else, you need one thing from the user: "
-        f"{field_name}. You have NO tools on this message. Do not guess, do "
-        f"not assume a value for it, and do not describe what you would do "
-        f"once you had it. Ask one short, plain question about {field_name} "
-        f"and stop there."
+        f"This request may be missing one detail: {field_name}. First check "
+        f"whether the user already gave it earlier in this conversation, "
+        f"whether a card or data shown above supplies it, or whether a tool "
+        f"can look it up or will ask for it on its own card. If so, carry on "
+        f"and use your tools as normal. Only if it is genuinely unknown and "
+        f"the request cannot start without it, ask one short, plain question "
+        f"about {field_name}. Never invent a value for it."
     ))
 
 
@@ -299,8 +331,32 @@ PANEL_NOTE = (
     "question in ONE short sentence.]"
 )
 
+#: For a result whose rows are laid out as a table under the reply. One
+#: answer, in two parts that do not overlap: the sentence says what was
+#: asked, the table carries the rows.
+TABLE_NOTE = (
+    "\n\n[The rows of this result are shown to the user as a table directly "
+    "under your reply, with every figure. Your reply and the table are ONE "
+    "answer, so do not say anything twice: answer what they asked in one or "
+    "two short sentences -- the count, the total, the one figure they wanted "
+    "-- and do not list the rows or repeat the table's figures, even if they "
+    "asked for the full list. If the result says only some rows could be read "
+    "or shown, say how many of how many.]"
+)
 
-def tool_result_message(name, result, budget, panelled=False, call_id=None):
+#: For a result with nothing shown beside the reply. The reply is then the
+#: only place the answer appears, so it has to be the whole answer.
+WHOLE_ANSWER_NOTE = (
+    "\n\n[The user sees ONLY your reply -- this result is not shown to them. "
+    "So your reply must be the complete answer to what they asked: include "
+    "every figure and every item they asked for, copied exactly as given "
+    "above, one item per line when there are several. Leave out what they did "
+    "not ask about. Never round, total or recalculate a figure yourself.]"
+)
+
+
+def tool_result_message(name, result, budget, panelled=False, call_id=None,
+                        tabled=False, shown=True):
     """One tool's outcome, as a turn in the conversation.
 
     Sent with ``role='tool'`` where the backend understands it. The text is
@@ -320,8 +376,21 @@ def tool_result_message(name, result, budget, panelled=False, call_id=None):
     falls back to it: a backend that reports no id still has to be answerable.
     """
     content = result.for_model(limit=budget.tool_result_chars)
-    if panelled:
+    if panelled and tabled:
+        content += TABLE_NOTE
+        shown_rows = len(result.display.get('rows') or ())
+        all_rows = result.display.get('row_count') or shown_rows
+        if all_rows > shown_rows:
+            # The model cannot see the table, so it called 200 of 335 rows
+            # "the complete list".
+            content += (
+                f"\n[The table shows the first {shown_rows} of {all_rows} rows. "
+                f"Say that -- do not call it complete.]"
+            )
+    elif panelled and shown:
         content += PANEL_NOTE
+    elif panelled:
+        content += WHOLE_ANSWER_NOTE
     return ChatMessage(role='tool', name=name, content=content,
                        tool_call_id=call_id or name)
 

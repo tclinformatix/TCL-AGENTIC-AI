@@ -13,9 +13,9 @@ from decimal import Decimal
 from agent import links
 
 from ...registry import Scope, ToolSpec, register_tool
-from ...results import empty, invalid, ok, unavailable
-from .._erp_http import (body, clean, get, money, number, quantity, rows,
-                         total_count)
+from ...results import empty, invalid, layout, ok, unavailable
+from .._erp_http import (body, clean, fetch_all, get, money, number,
+                         quantity, rows, total_count)
 from ._find import ProjectProblem, resolve_project
 from ._scope import CompanyAmbiguous, CompanyUnavailable, company_problem, resolve_company
 
@@ -25,7 +25,10 @@ LINES = ('/api/project-management/boq-management/boq-header-line-items/'
 COMPANY_LINES = ('/api/project-management/boq-management/boq-header-line-items/'
                  'fetch-company-boq-header-line-items/')
 
-LIST_LIMIT = 12
+#: Rows written out in full. A BOQ is the thing people ask to see "all items"
+#: of, so this is generous; past it the text says how many were left out
+#: rather than implying the list is complete.
+LIST_LIMIT = 60
 
 
 def _header_of_line(context, company_id, line_code):
@@ -119,15 +122,27 @@ def _boqs_under_project(context, company_id, project_code):
         f'{total} BOQ(s) under project {project_code}:\n'
         + '\n'.join(lines) + more,
         data=found,
+        display=layout(
+            title=f'BOQs under project {project_code}',
+            facts=[('BOQs', total)],
+            columns=('Code', 'Title', 'Work', 'Status'),
+            rows=[
+                [clean(row.get('code')), clean(row.get('title')),
+                 clean(row.get('project_work_name')),
+                 clean(row.get('status_display') or row.get('status'))]
+                for row in found
+            ],
+            total=total,
+        ),
         references=links.references(*chips, links.boq_list()),
     )
 
 
 def _one_boq(context, company_id, code):
-    payload = get(LINES, context, {
-        'company_id': company_id, 'boq_header_code': code, 'page_size': 500,
-    })
-    found = rows(payload, 'boq_header_line_items', 'line_items')
+    found, total, truncated = fetch_all(
+        LINES, context, {'company_id': company_id, 'boq_header_code': code},
+        'boq_header_line_items', 'line_items', fetch=get,
+    )
     if found is None:
         return unavailable(
             f"ERP returned the lines of BOQ {code} in a shape this assistant "
@@ -162,12 +177,21 @@ def _one_boq(context, company_id, code):
         label = clean(row.get('item_name') or row.get('description'))[:60]
         reference = row.get('reference_to_client_BOQ')
         prefix = f"{clean(reference)} " if reference else ''
+        code_part = f" [{clean(row.get('code'))}]" if row.get('code') else ''
         lines.append(
-            f"- {prefix}{label}: "
+            f"- {prefix}{label}{code_part}: "
             f"{quantity(row.get('quantity'))} {clean(row.get('unit_symbol'), '')}"
             f" @ {money(row.get('rate'))} = {money(row.get('estimated_cost'))}"
         )
-    more = f'\n(and {len(found) - LIST_LIMIT} more lines)' if len(found) > LIST_LIMIT else ''
+    more = ''
+    if len(found) > LIST_LIMIT:
+        more = (f'\n(showing {LIST_LIMIT} of {len(found)} lines; '
+                f'{len(found) - LIST_LIMIT} more are not listed here)')
+    if truncated:
+        # The total below would be short, and a short total that looks whole is
+        # the failure this module exists to prevent.
+        more += (f'\nOnly {len(found)} of {total} lines could be read, so the '
+                 f'total covers those lines only.')
 
     # Stated rather than left for the reader to infer from a short total. A BOQ
     # arriving without rates is a normal thing -- the client has not priced it
@@ -183,6 +207,22 @@ def _one_boq(context, company_id, code):
         f'{money(total_value)} across {priced} priced line(s).\n'
         + '\n'.join(lines) + more + gap,
         data=found,
+        display=layout(
+            title=f'BOQ {code}',
+            facts=[('Line items', len(found)), ('Total', money(total_value)),
+                   ('Without a rate', unpriced or '')],
+            columns=('Ref', 'Item', 'Qty', 'Unit', 'Rate', 'Amount'),
+            align=('left', 'left', 'right', 'left', 'right', 'right'),
+            rows=[
+                [clean(row.get('reference_to_client_BOQ') or row.get('code')),
+                 clean(row.get('item_name') or row.get('description'))[:80],
+                 quantity(row.get('quantity')), clean(row.get('unit_symbol'), ''),
+                 money(row.get('rate')), money(row.get('estimated_cost'))]
+                for row in found
+            ],
+            notes=[(f'Only {len(found)} of {total} lines could be read, so the '
+                    f'total covers those lines only.') if truncated else ''],
+        ),
         references=links.references(
             links.boq(header_id, company_id), links.boq_list(),
         ),

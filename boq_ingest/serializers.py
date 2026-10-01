@@ -69,6 +69,11 @@ class CommitSerializer(serializers.Serializer):
     rows = serializers.ListField(
         child=serializers.DictField(), required=False, allow_empty=False,
     )
+    #: The work breakdown for any row that does not carry its own -- the
+    #: review screen's "apply to all". Every imported line must end up with
+    #: one; see the commit view.
+    work_breakdown_code = serializers.CharField(max_length=100, required=False,
+                                                allow_blank=True)
     #: Send the rows that still carry a problem anyway. Off by default: the
     #: safe reading of silence is "import what is known good".
     include_flagged = serializers.BooleanField(required=False, default=False)

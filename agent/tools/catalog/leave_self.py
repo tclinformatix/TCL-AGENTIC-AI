@@ -517,6 +517,14 @@ def apply_for_leave(arguments, context):
 # Cancelling
 
 
+#: What to say when HRM does not let the employee cancel their own request.
+CANNOT_SELF_CANCEL = (
+    'A leave request cannot be cancelled by the employee once it has been '
+    'submitted. To have it cancelled, ask HR or the approver it is currently '
+    'waiting with.'
+)
+
+
 def cancel_my_leave_preview(arguments, context):
     """Show the request that would be cancelled, and ask."""
     request_id = arguments.get('leave_request_id')
@@ -533,6 +541,19 @@ def cancel_my_leave_preview(arguments, context):
 
     body = payload.get('data') if isinstance(payload.get('data'), dict) else payload
     status = clean(body.get('status'))
+    if body.get('can_cancel') is False:
+        # HRM's own answer to "may this person cancel this request". It no
+        # longer lets an employee cancel leave once it is submitted, and
+        # offering a "Cancel it" button that HRM then refuses is what showed
+        # people "That could not be completed (400)". Read from the flag rather
+        # than hardcoded, so the card comes back by itself if that rule changes.
+        return ok(
+            CANNOT_SELF_CANCEL + ' Nothing has been changed.',
+            note='Tell the user exactly this. Do not offer to cancel it and do '
+                 'not suggest trying again.',
+            data=body,
+            references=links.references(links.my_request(request_id)),
+        )
     if status.lower() != 'pending':
         # HRM refuses this too, but saying so here means the user is told why
         # rather than shown a button that fails.
@@ -584,6 +605,15 @@ def _choose_a_request_to_cancel(context):
         return empty(
             'The user has no pending leave requests, so there is nothing to '
             'cancel.',
+            references=(links.my_requests(),),
+        )
+
+    found = [row for row in found if row.get('can_cancel') is not False]
+    if not found:
+        return ok(
+            CANNOT_SELF_CANCEL + ' Nothing has been changed.',
+            note='Tell the user exactly this. Do not offer to cancel it and do '
+                 'not suggest trying again.',
             references=(links.my_requests(),),
         )
 
@@ -654,7 +684,9 @@ register_tool(ToolSpec(
     description=(
         "List the user's own leave requests and their approval status. Use this "
         "when they ask what leave they have applied for, whether a request was "
-        "approved, or about their leave history."
+        "approved, or about their leave history. Only leave THEY applied "
+        "for: it knows nothing about requests they approved or rejected for "
+        "other people, and there is no tool for that history -- say so."
     ),
     summary='List your leave requests and their status',
     parameters={
@@ -757,8 +789,9 @@ register_tool(ToolSpec(
     description=(
         "Cancel one of the user's own pending leave requests. Use this when "
         "they want to withdraw, cancel or call off leave they applied for.\n\n"
-        "This does NOT cancel anything on its own. It shows the user the "
-        "request and asks them to confirm."
+        "This does NOT cancel anything on its own. It checks whether the "
+        "request can still be cancelled by them and either says why not, or "
+        "shows the request and asks them to confirm."
     ),
     summary='Cancel one of your leave requests (you confirm first)',
     parameters={

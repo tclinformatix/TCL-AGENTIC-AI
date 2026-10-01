@@ -270,7 +270,7 @@ def _run(spec, interaction, extra, user, user_token, option, card, values):
             logger.info(
                 "HRM refused confirmed write %s: %s", spec.name, exc.message,
             )
-            return refused(_refusal_note(exc.message),
+            return refused(_refusal_note(exc.message, spec.service),
                            service=spec.service, mutating=spec.mutating)
         logger.warning("Confirmed write %s failed: %s", spec.name, exc)
         verified = _verify_ambiguous_write(spec, runner, arguments, scoped)
@@ -471,7 +471,7 @@ _UNINFORMATIVE = (
 )
 
 
-def _refusal_note(message):
+def _refusal_note(message, service='hrm'):
     """What to tell the user when the far side refused the write.
 
     **Wording, not instructions.** Everything here can be shown to a person
@@ -491,16 +491,19 @@ def _refusal_note(message):
     internal sentences there is no reason to pass on, and saying so plainly
     beats dressing up an error code as an explanation.
     """
-    reason = _sentence(message)
+    reason = _sentence(message, service)
     if reason.rstrip('.').strip().lower() in _UNINFORMATIVE:
+        # Only HRM's writes here are leave; an ERP refusal that pointed at the
+        # leave screen sent somebody creating a BOQ line to the wrong module.
+        where = 'The leave screen' if service == 'hrm' else 'The matching screen'
         return (
-            "It did not go through, and nothing was changed. The leave screen "
-            "in Nexora is the quickest way to try again."
+            f"It did not go through, and nothing was changed. {where} "
+            f"in Nexora is the quickest way to try again."
         )
     return f"{reason} Nothing was changed."
 
 
-def _sentence(message):
+def _sentence(message, service='hrm'):
     """HRM's refusal, as one sentence fit to repeat.
 
     HRM's leave module raises ``ValidationError`` with human text already --
@@ -515,5 +518,5 @@ def _sentence(message):
     """
     text = str(message or '').strip().split('\n')[0].strip()
     if not text or len(text) > 300:
-        return 'HRM would not accept that.'
+        return f'{str(service or "hrm").upper()} would not accept that.'
     return text if text.endswith(('.', '!', '?')) else text + '.'

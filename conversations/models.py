@@ -436,7 +436,7 @@ class PendingInteraction(models.Model):
     # than applied again. Without it, "approve" is one flaky network away from
     # being two approvals -- and HRM's own client deliberately does not retry
     # POSTs for the same reason.
-    idempotency_key = models.CharField(max_length=64, unique=True, null=True, blank=True)
+    idempotency_key = models.CharField(max_length=128, unique=True, null=True, blank=True)
 
     created_at = models.DateTimeField(auto_now_add=True)
     expires_at = models.DateTimeField()

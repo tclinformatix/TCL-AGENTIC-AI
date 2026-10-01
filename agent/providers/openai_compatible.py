@@ -59,6 +59,12 @@ _ABSORB_WAIT = 4.0
 #: that silently takes half a minute to start.
 _MAX_RATE_LIMIT_WAITS = 2
 
+#: Appended when the backend stops for length (``finish_reason == 'length'``).
+CUT_SHORT_NOTE = (
+    "\n\nThat is as much as fits in one reply, so this answer is not complete. "
+    "Ask me to continue and I will carry on from here."
+)
+
 
 class OpenAICompatibleProvider(LLMProvider):
 
@@ -113,7 +119,7 @@ class OpenAICompatibleProvider(LLMProvider):
             payload['tools'] = normalise_tools(tools)
         return payload
 
-    def _learn(self, status_code, body):
+    def _learn(self, status_code, body, applied=None):
         """Read a refusal for something to change, and change it.
 
         Returns ``True`` when the request is worth sending again. The backend
@@ -144,10 +150,19 @@ class OpenAICompatibleProvider(LLMProvider):
         else:
             return False
 
-        if learned in quirks:
+        # ``applied`` is what THIS request was built with. The shared set can
+        # have moved on since: straight after a restart two requests go out
+        # together, both are refused for the same parameter, and the slower
+        # one finds the lesson already learned by the faster. That is not
+        # "applied and refused again" -- its own payload never had the fix --
+        # and treating it as such failed the first concurrent turn after every
+        # deploy.
+        if learned in (quirks if applied is None else applied):
             # Already applied and refused again: something else is wrong, and
             # re-sending the identical request would loop.
             return False
+        if learned in quirks:
+            return True
 
         quirks.add(learned)
         logger.info("%s at %s does not accept %s; using %s from now on",
@@ -162,6 +177,7 @@ class OpenAICompatibleProvider(LLMProvider):
 
         waits = 0
         for _ in range(_MAX_ADAPTATIONS + _MAX_RATE_LIMIT_WAITS):
+            applied = frozenset(self._dialect())
             payload = self._payload(messages, tools, options)
             try:
                 async with httpx.AsyncClient(timeout=timeout) as client:
@@ -171,7 +187,7 @@ class OpenAICompatibleProvider(LLMProvider):
                     ) as response:
                         if response.status_code >= 400:
                             body = (await response.aread()).decode('utf-8', 'replace')
-                            if self._learn(response.status_code, body):
+                            if self._learn(response.status_code, body, applied):
                                 # Not a retry of a failed call: the call never
                                 # ran. Nothing has been yielded yet either, so
                                 # re-sending is invisible to the caller.
@@ -235,6 +251,7 @@ class OpenAICompatibleProvider(LLMProvider):
         # they are accumulated by index and emitted once, whole.
         pending_tools = {}
         usage = None
+        cut_short = False
 
         async for line in response.aiter_lines():
             line = line.strip()
@@ -257,6 +274,8 @@ class OpenAICompatibleProvider(LLMProvider):
 
             for choice in event.get('choices') or []:
                 delta = choice.get('delta') or {}
+                if choice.get('finish_reason') == 'length':
+                    cut_short = True
 
                 text = delta.get('content')
                 if text:
@@ -270,6 +289,11 @@ class OpenAICompatibleProvider(LLMProvider):
                 type=StreamChunk.TOOL_CALLS,
                 tool_calls=self._finish_tool_calls(pending_tools),
             )
+        elif cut_short:
+            # The model ran out of output budget mid-answer. Said, rather than
+            # left as a list that simply stops -- which reads as "that is all
+            # there is" and is how a partial list gets taken for a whole one.
+            yield StreamChunk(type=StreamChunk.TEXT, text=CUT_SHORT_NOTE)
 
         yield StreamChunk(type=StreamChunk.DONE, usage=usage)
 

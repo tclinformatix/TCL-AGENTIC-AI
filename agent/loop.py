@@ -70,9 +70,32 @@ from .work.state import merge as merge_work_state
 #: deliberately far short of the full history this turn's prompt carries --
 #: the interpreter is answering "what is this message about", not
 #: summarising the thread.
-_INTERPRETER_CONTEXT_TURNS = 5
+_INTERPRETER_CONTEXT_TURNS = 8
 
 logger = logging.getLogger('nexora_ai.agent')
+
+def _has_new_file(attachments):
+    """Did this message itself arrive with a file?"""
+    return any(not getattr(a, 'earlier', False) for a in (attachments or ()))
+
+
+def _interpreter_notes(carried, cards, work_state):
+    """Short context for the interpreter, beyond the last few messages."""
+    notes = []
+    state = work_state or {}
+    if state.get('outcome'):
+        notes.append(f"What this conversation has been working on: {state['outcome']}")
+    if state.get('pending_question'):
+        notes.append(
+            f"The assistant's last turn was waiting on: {state['pending_question']}. "
+            f"A short reply now is most likely the answer to that."
+        )
+    if cards is not None:
+        notes.append(cards.content[-1500:])
+    if carried is not None:
+        notes.append(carried.content[-1500:])
+    return notes
+
 
 class TurnResult:
     """What a completed turn produced, for the runtime to store."""
@@ -132,6 +155,10 @@ class AgentLoop:
         references, proposals, findings = [], [], []
         ingest_blocks = []
 
+        # Read before the interpreter runs, because it needs them too.
+        carried = carried_findings(history)
+        cards = proposed_cards(await self._recent_cards())
+
         capabilities = None
         offered = []
         #: Set only when NEXORA_AI_INTERPRETER != 'off' and access resolved --
@@ -152,7 +179,10 @@ class AgentLoop:
                 capabilities.allowed, message_text, self.budget,
                 recent_names=recent_tools,
                 # A file is part of what was asked, not context around it.
-                has_attachments=bool(attachments),
+                # Only one sent *with this message*: a file from earlier in
+                # the thread is context, and must not make every later message
+                # look like it carries a document.
+                has_attachments=_has_new_file(attachments),
                 # "250000000" answers a question; it does not start a subject.
                 offered_last=offered_last,
             )
@@ -164,18 +194,28 @@ class AgentLoop:
             # must get no tools at all, meta tool included -- see
             # agent.tools.router's module docstring on why a model handed
             # anything at all calls it.
-            is_small_talk = not attachments and router.is_small_talk(message_text)
+            is_small_talk = (not _has_new_file(attachments)
+                             and router.is_small_talk(message_text))
 
             interpreter_mode = getattr(settings, 'NEXORA_AI_INTERPRETER', 'off')
             if interpreter_mode != 'off':
                 # Shadow: computed and logged to the ledger, never consulted
                 # for `offered`, the prompt, or the reply. See
                 # nexora_ai/settings/base.py's comment on this setting.
+                # What the transcript alone does not show: the question a card
+                # is waiting on, what was just looked up, and what the thread
+                # is working towards. Without these "casual leave" -- the
+                # answer to "which leave type?" -- read as a new request
+                # missing its dates, and "BOQH-2609-0001" as one missing its
+                # filters.
                 spec = await interpret(
                     self.provider, self.budget, message_text, capabilities.allowed,
                     recent_turns=[
                         (m.role, m.content) for m in history[-(_INTERPRETER_CONTEXT_TURNS + 1):-1]
                     ],
+                    context_notes=_interpreter_notes(
+                        carried, cards, await self._load_work_state(),
+                    ),
                 )
                 decision = policy.decide(spec)
                 ledger.interpret({
@@ -188,16 +228,23 @@ class AgentLoop:
                     'dropped': list(spec.dropped),
                 })
 
-                if interpreter_mode == 'on' and decision.ask_field:
-                    # policy.decide's "at most one question a turn, and
-                    # nothing else runs until it's answered" -- enforced here,
-                    # not just requested in the prompt (see
-                    # prompts.ask_field_message). No tool at all this turn,
-                    # meta tool included: a model with nothing to call cannot
-                    # guess its way around the question by mistake.
-                    offered = []
-                elif interpreter_mode == 'on' and not is_small_talk and (
-                        spec.mode != 'converse' or spec.actions):
+                # An unresolved field no longer empties `offered`. It used to:
+                # "nothing else runs until it's answered", enforced by handing
+                # the model no tools. But the interpreter's guess that a field
+                # is missing was wrong often enough -- "filters", "group_by",
+                # a period the tool defaults itself -- that mid-conversation
+                # turns were routinely left with nothing to call, and replied
+                # "the leave tool isn't available right now" to a person whose
+                # previous message had used it. A new chat worked because
+                # there was no history for the guess to trip over.
+                #
+                # The question is still put to the model (see
+                # prompts.ask_field_message), as a thing to check rather than
+                # a lock. A write that is genuinely missing a detail is asked
+                # about by its own card, which is where the question belongs.
+                if interpreter_mode == 'on' and not is_small_talk and (
+                        spec.mode != 'converse' or spec.actions
+                        or decision.ask_field):
                     # Only on a turn that actually asked for something --
                     # `spec.mode not in ('converse',) or spec.actions`. A
                     # `converse` turn with no actions can still carry a
@@ -217,7 +264,6 @@ class AgentLoop:
                         offered = [*offered, *hinted]
 
             if (not is_small_talk
-                    and not (interpreter_mode == 'on' and decision is not None and decision.ask_field)
                     and getattr(settings, 'NEXORA_AI_FIND_CAPABILITY', 'off') == 'on'
                     and self.budget.tier != Tier.MINIMAL):
                 # A meta tool, never a router match (no triggers/phrases) and
@@ -227,14 +273,25 @@ class AgentLoop:
                 if meta_tool is not None and meta_tool.name not in {s.name for s in offered}:
                     offered = [*offered, meta_tool]
 
+            if not is_small_talk and (access.locations or access.is_superuser):
+                # Their own scope, listed in full -- see
+                # `agent/tools/catalog/locations.py`.
+                lister = get_tool('list_locations')
+                if lister is not None and lister.name not in {s.name for s in offered}:
+                    offered = [*offered, lister]
+
+            if attachments and not is_small_talk:
+                # The conversation has a file in it, so reading one is always
+                # on the table -- see `agent/tools/catalog/documents.py`.
+                reader = get_tool('read_attachment')
+                if reader is not None and reader.name not in {s.name for s in offered}:
+                    offered = [*offered, reader]
+
             ledger.offer(offered)
 
-        carried = carried_findings(history)
         # Only findings set this. A card is what the assistant *offered*, not
         # something it looked up, so it must not license a read claim.
         ledger.carried = carried is not None
-
-        cards = proposed_cards(await self._recent_cards())
 
         messages = self._build_prompt(
             history, attachments, profile, capabilities, offered, access_error,
@@ -383,10 +440,22 @@ class AgentLoop:
                 panelled = bool(
                     result.status in Status.EVIDENCE and result.text
                 )
+                # One answer, not two. A result's own text used to be shown in
+                # a block under the reply as well as retold in it, and people
+                # read the same thing twice. Now the reply is the answer; a
+                # result that is a list adds its rows as a table, and nothing
+                # else is shown beside it.
+                #
+                # The text block survives only below the advanced tier, where
+                # it was put for a reason: a small model relays a four-row
+                # balance faithfully about half the time.
+                tabled = bool(panelled and isinstance(result.display, dict)
+                              and result.display.get('rows'))
+                shown = tabled or self.budget.tier != Tier.ADVANCED
                 messages.append(
                     prompts.tool_result_message(
                         call.get('name') or 'tool', result, self.budget,
-                        panelled=panelled,
+                        panelled=panelled, tabled=tabled, shown=shown,
                         # The same fallback `_assistant_tool_turn` uses, so the
                         # result and the call it answers agree on the id.
                         call_id=call.get('id') or call.get('name'),
@@ -422,6 +491,13 @@ class AgentLoop:
                         # person, and a handler's instructions to the model
                         # belong to the other audience. See ToolResult.note.
                         'text': result.for_user,
+                        # The same answer laid out as a title, figures and a
+                        # table, for the tools that provide one. The panel
+                        # falls back to `text` when this is absent.
+                        **({'display': result.display} if tabled else {}),
+                        # Whether the browser shows this at all. Stored either
+                        # way: a follow-up is answered from it.
+                        'show': shown,
                     })
 
                 if result.status == Status.PROPOSED and result.interaction:
@@ -682,6 +758,11 @@ class AgentLoop:
         )
         if scope:
             blocks.append(scope)
+        companies = prompts.companies_message(
+            capabilities.access, getattr(self.user, 'company_reference_id', None)
+        )
+        if companies:
+            blocks.append(companies)
 
         if decision is not None and decision.ask_field:
             # Takes precedence over disclosing an assumption: `policy.decide`

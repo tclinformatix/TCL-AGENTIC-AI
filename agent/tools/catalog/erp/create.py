@@ -29,7 +29,7 @@ from agent.interactions import (ON_SCREEN, Fact, Field, Interaction, Kind,
 
 from ...registry import Confirm, Scope, ToolSpec, register_tool
 from ...results import invalid, ok, proposed, unavailable
-from .._erp_http import body, clean, get, post
+from .._erp_http import body, clean, get, post, rows
 from ._find import ProjectProblem, resolve_project
 from ._scope import CompanyAmbiguous, CompanyUnavailable, company_problem, resolve_company
 
@@ -50,32 +50,103 @@ CREATE_BOQ_ITEM = ('/api/project-management/boq-management/'
 CHOICE_LIMIT = 25
 
 
-def _options(context, company_id, want, key, id_field, label_field,
-             endpoint=UTILS, **extra):
-    """``[Option]`` from one of ERP's own lists, or ``None`` if unreadable."""
+#: Pages of one utils list read before giving up. `MetadataBuilder` hands out
+#: twenty rows a page, so this is two hundred.
+UTILS_PAGES = 10
+
+
+def _utils_rows(context, company_id, want, key, endpoint=UTILS, **extra):
+    """Every row of one of ERP's utils lists, or ``None`` if unreadable.
+
+    The utils endpoints page at twenty rows under ``<key>_page``. Reading only
+    the first page meant a company's twenty-first unit, or a project's
+    twenty-first work breakdown, could never be picked or matched.
+    """
     params = {'company_id': company_id, want: 'true'}
     params.update(extra)
-    try:
-        payload = get(endpoint, context, params) or {}
-    except Exception:
-        logger.warning('Could not read %s from ERP', want, exc_info=True)
-        return None
 
-    found = payload.get(key)
-    if isinstance(found, dict):
-        # `MetadataBuilder` returns a paged envelope per key. An empty
-        # `results` is a real answer -- "this company has none" -- so it must
-        # not fall through to `data` and end up as None, which is this
-        # function's word for unreadable. The two produce opposite sentences.
-        found = found['results'] if 'results' in found else found.get('data')
-    if not isinstance(found, list):
-        return None
+    collected = []
+    for page in range(1, UTILS_PAGES + 1):
+        try:
+            payload = get(endpoint, context,
+                          params if page == 1 else {**params, f'{key}_page': page}) or {}
+        except Exception:
+            logger.warning('Could not read %s from ERP', want, exc_info=True)
+            return None if page == 1 else collected
 
+        found = payload.get(key)
+        total = None
+        if isinstance(found, dict):
+            # `MetadataBuilder` returns a paged envelope per key. An empty
+            # `results` is a real answer -- "this company has none" -- so it
+            # must not fall through to `data` and end up as None, which is this
+            # function's word for unreadable. The two produce opposite
+            # sentences.
+            total = found.get('count')
+            found = found['results'] if 'results' in found else found.get('data')
+        if not isinstance(found, list):
+            return None if page == 1 else collected
+
+        collected.extend(row for row in found if isinstance(row, dict))
+        if not found or not isinstance(total, int) or len(collected) >= total:
+            break
+    return collected
+
+
+def _options(context, company_id, want, key, id_field, label_field,
+             endpoint=UTILS, limit=CHOICE_LIMIT, label=None, **extra):
+    """``[Option]`` from one of ERP's own lists, or ``None`` if unreadable.
+
+    ``label`` is a function of the row, for a list whose rows need more than
+    one field to tell apart.
+    """
+    found = _utils_rows(context, company_id, want, key, endpoint=endpoint, **extra)
+    if found is None:
+        return None
     return [
-        Option(str(row.get(id_field)), clean(row.get(label_field)))
-        for row in found[:CHOICE_LIMIT]
-        if isinstance(row, dict) and row.get(id_field)
+        Option(str(row.get(id_field)),
+               label(row) if label else clean(row.get(label_field)))
+        for row in found[:limit]
+        if row.get(id_field)
     ]
+
+
+#: For lists a person genuinely has to pick from in full -- units and work
+#: breakdowns -- where cutting at `CHOICE_LIMIT` would hide the right answer.
+LONG_CHOICE_LIMIT = 200
+
+
+def _breakdown_label(row):
+    """``"Brick work (WB-014) — Civil"``: the breakdown, then its work type."""
+    text = clean(row.get('name'))
+    if row.get('code'):
+        text += f" ({row['code']})"
+    work_type = row.get('work_type__work_type') or row.get('work_type_name')
+    return f'{text} — {work_type}' if work_type else text
+
+
+def _match_breakdown(options, breakdown, work_type):
+    """The breakdown the user named, narrowed by a work type if they gave one.
+
+    Never a guess: two breakdowns that both fit leave the field empty for the
+    person to choose, which is a question they can see.
+    """
+    pool = options
+    if work_type:
+        needle = str(work_type).strip().lower()
+        narrowed = [o for o in options if o.label.lower().endswith(f'— {needle}')
+                    or needle in o.label.lower().rsplit('—', 1)[-1]]
+        pool = narrowed or options
+    if breakdown:
+        needle = str(breakdown).strip().lower()
+        exact = [o for o in pool
+                 if o.label.lower().split(' (')[0].split(' — ')[0] == needle
+                 or o.id == str(breakdown).strip()]
+        if len(exact) == 1:
+            return exact[0]
+        partial = [o for o in pool if needle in o.label.lower().rsplit('—', 1)[0]]
+        return partial[0] if len(partial) == 1 else None
+    return pool[0] if (work_type and len(pool) == 1) else None
 
 
 def _squash(text):
@@ -381,6 +452,38 @@ def create_boq_header(arguments, context):
 # One BOQ line item
 # ---------------------------------------------------------------------------
 
+BOQ_HEADERS = '/api/project-management/boq-management/boq-header/fetch-boq-header/'
+_BOQ_CODE = re.compile(r'\bBOQH-[A-Za-z0-9_-]+', re.I)
+
+
+def _named_boq(context, company_id, arguments):
+    """The BOQ a ``BOQH-...`` code in the request names, as ``{id, project_code}``.
+
+    Looked for in both arguments, because a model handed "add a line to
+    BOQH-2609-0001" puts the code wherever it sees a slot for it. ``None`` when
+    no code was given or ERP knows no such BOQ -- the ordinary project-first
+    path then reports what is missing.
+    """
+    for key in ('boq', 'project'):
+        found = _BOQ_CODE.search(str(arguments.get(key) or ''))
+        if found:
+            break
+    else:
+        return None
+
+    wanted = found.group(0).upper()
+    try:
+        payload = get(BOQ_HEADERS, context, {
+            'company_id': company_id, 'search': wanted, 'page_size': 5,
+        })
+    except Exception:
+        return None
+    for row in rows(payload, 'boq_headers') or ():
+        if clean(row.get('code')).upper() == wanted and row.get('project_code'):
+            return {'id': row.get('id'), 'project_code': row.get('project_code')}
+    return None
+
+
 def create_boq_item_preview(arguments, context):
     """Add a single line to a BOQ.
 
@@ -394,8 +497,14 @@ def create_boq_item_preview(arguments, context):
     except (CompanyUnavailable, CompanyAmbiguous) as exc:
         return company_problem(exc)
 
+    # "Add a line to BOQH-2609-0001" names the BOQ and not the project. The
+    # BOQ knows its project, so that is enough -- asked for a project it was
+    # never given, this used to answer that no project matched the BOQ's code.
+    named_boq = _named_boq(context, company_id, arguments)
     try:
-        code = resolve_project(context, company_id, arguments.get('project'))
+        code = resolve_project(
+            context, company_id,
+            named_boq['project_code'] if named_boq else arguments.get('project'))
     except ProjectProblem as exc:
         return invalid(exc.message, note=exc.note)
 
@@ -427,17 +536,49 @@ def create_boq_item_preview(arguments, context):
         )
 
     units = _options(context, company_id, 'uom', 'uom', 'id', 'symbol',
-                     endpoint=LINE_UTILS)
+                     endpoint=LINE_UTILS, limit=LONG_CHOICE_LIMIT)
     if not units:
         return unavailable(
             'The unit list could not be read from ERP, and ERP needs a unit '
             'on every line. Tell the user to try again shortly.'
         )
 
+    # Work type and work breakdown. ERP leaves the breakdown optional on
+    # create -- deliberately, for data migration -- and the BOQ screen makes
+    # both mandatory. This card is a way of using that screen, so it holds the
+    # same line: a BOQ line added here without a breakdown is a line the
+    # screen would never have let anybody save.
+    breakdowns = _options(
+        context, company_id, 'work_breakdown', 'work_breakdown', 'id', 'name',
+        endpoint=LINE_UTILS, limit=LONG_CHOICE_LIMIT, label=_breakdown_label,
+        project_code=code,
+    )
+    if breakdowns is None:
+        return unavailable(
+            'The work breakdowns for this project could not be read from ERP, '
+            'and a BOQ line needs one. Tell the user to try again shortly.'
+        )
+    if not breakdowns:
+        return invalid(
+            f'Project {code} has no work type or work breakdown set up yet, and '
+            f'every BOQ line item needs one.',
+            note='Tell the user a work type and a work breakdown have to be '
+                 'created for this project first, in Project Management, and '
+                 'that the line can be added straight after.',
+        )
+    chosen_breakdown = _match_breakdown(
+        breakdowns, arguments.get('work_breakdown'), arguments.get('work_type'))
+    if chosen_breakdown is None and len(breakdowns) == 1:
+        # The only one the project has: a default, still shown and changeable.
+        chosen_breakdown = breakdowns[0]
+
     # One BOQ under the project is not a choice, it is the answer -- and it
     # is still visible in the select, so it is a default rather than a
     # decision made for them.
     chosen_boq = _match(boqs, arguments.get('boq'))
+    if chosen_boq is None and named_boq:
+        chosen_boq = next(
+            (option for option in boqs if str(option.id) == str(named_boq['id'])), None)
     if chosen_boq is None and len(boqs) == 1:
         chosen_boq = boqs[0]
     chosen_unit = _match_unit(units, arguments.get('unit'))
@@ -449,7 +590,12 @@ def create_boq_item_preview(arguments, context):
         fields=(
             Field('boq', 'BOQ', 'select', required=True, options=tuple(boqs),
                   value=chosen_boq.id if chosen_boq else None),
+            Field('work_breakdown', 'Work type / work breakdown', 'select',
+                  required=True, options=tuple(breakdowns),
+                  value=chosen_breakdown.id if chosen_breakdown else None),
             Field('item_name', 'Item', 'text', required=True, value=name),
+            Field('description', 'Description', 'text', required=True,
+                  value=(arguments.get('description') or '').strip() or name),
             Field('quantity', 'Quantity', 'text', required=True,
                   value=(arguments.get('quantity') or '') or None),
             Field('unit', 'Unit', 'select', required=True, options=tuple(units),
@@ -477,10 +623,20 @@ def create_boq_item_preview(arguments, context):
 
 
 def create_boq_item(arguments, context):
+    if not str(arguments.get('work_breakdown') or '').strip():
+        # The card requires it; this is the same rule held a second time, on
+        # the side that writes, so no route to this handler can skip it.
+        return invalid(
+            'A work type and work breakdown must be chosen for a BOQ line item. '
+            'Nothing was added.'
+        )
+
     payload = {
         'boq_header': arguments.get('boq'),
+        'work_breakdown': arguments.get('work_breakdown'),
         'item_name': arguments.get('item_name'),
-        'description': arguments.get('item_name'),
+        'description': (arguments.get('description') or '').strip()
+                       or arguments.get('item_name'),
         'unit': arguments.get('unit'),
         # The raw figure, not `quantity()` -- that one is a *display* helper
         # and renders a missing value as an em dash, which would reach ERP as
@@ -667,9 +823,16 @@ register_tool(ToolSpec(
     description=(
         "Add one line item to a BOQ — a work item with its quantity, unit and "
         "rate. Use this when the user wants to add, create or append an item "
-        "or a line to a BOQ.\n\n"
+        "or a line to a BOQ: 'add a BOQ item', 'add a line to BOQH-...'. A "
+        "BOQ item is the line of work itself; to plan a cost UNDER an existing "
+        "BOQ line ('add a budget item') use add_budget_item instead. This only "
+        "ADDS a new line: it cannot change, re-rate or delete an existing one "
+        "(a BOQI-... code). Asked for that, say it has to be done on the BOQ "
+        "screen and do not call this.\n\n"
         "Pass the project as the user said it; they are asked which BOQ "
-        "inside it, from the real list, so never guess a BOQ code. To add "
+        "inside it, from the real list, so never guess a BOQ code. Every line "
+        "must have a work type and work breakdown: pass them if the user said, "
+        "otherwise call this anyway and they choose on the card. To add "
         "many lines at once from a document, use import_boq_document "
         "instead. This does NOT add anything on its own — the user confirms "
         "first, and ERP generates the item code and works out the cost from "
@@ -725,6 +888,25 @@ register_tool(ToolSpec(
                     "The client BOQ reference if the user gave one, e.g. "
                     "4.07.01.03."
                 ),
+            },
+            'work_type': {
+                'type': 'string',
+                'description': (
+                    'The work type the line falls under, if the user said — '
+                    'e.g. "Civil". They will be shown the real list.'
+                ),
+            },
+            'work_breakdown': {
+                'type': 'string',
+                'description': (
+                    'The work breakdown the line falls under, if the user said '
+                    '— e.g. "Brick work". Mandatory on every line; they pick '
+                    'it on the card if you do not know it. Never invent one.'
+                ),
+            },
+            'description': {
+                'type': 'string',
+                'description': 'A fuller description, if the user gave one.',
             },
             'company': COMPANY_ARG,
         },

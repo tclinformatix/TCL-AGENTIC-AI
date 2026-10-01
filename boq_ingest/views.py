@@ -45,6 +45,8 @@ HEADERS_ENDPOINT = ('/api/project-management/boq-management/boq-header/'
                     'fetch-boq-header/')
 PROJECTS_ENDPOINT = '/api/project-management/projects/fetch-projects/'
 UTILS_ENDPOINT = '/api/project-management/project-management-utils/project/utils/'
+LINE_UTILS_ENDPOINT = ('/api/project-management/project-management-utils/'
+                       'boq-header-line-items/utils/')
 CREATE_HEADER_ENDPOINT = ('/api/project-management/boq-management/boq-header/'
                           'create-boq-header/')
 
@@ -248,7 +250,55 @@ class BOQExtractionTargetsView(_OwnedExtractionView):
                     'open': str(header.get('status') or '').lower() in self.OPEN,
                 } if header else None,
             })
-        return {'project': project, 'works': offered}
+        return {'project': project, 'works': offered,
+                'work_breakdowns': self._work_breakdowns(request, extraction, project)}
+
+    #: `MetadataBuilder` pages its lists at twenty; this is two hundred.
+    BREAKDOWN_PAGES = 10
+
+    def _work_breakdowns(self, request, extraction, project):
+        """The project's work breakdowns, each with the work type it is under.
+
+        Every imported line needs one. ERP leaves it optional -- for data
+        migration -- and the BOQ screen makes it mandatory, so a line imported
+        from a document without one is a line that screen would never have
+        saved. The review table asks for it per row; this is its list.
+
+        An unreadable list is returned empty rather than failing the whole
+        targets call: the works are still worth showing, and the commit will
+        refuse rows with no breakdown either way.
+        """
+        collected = []
+        for page in range(1, self.BREAKDOWN_PAGES + 1):
+            params = {
+                'company_id': extraction.company_id,
+                'work_breakdown': 'true',
+                'project_code': project,
+            }
+            if page > 1:
+                params['work_breakdown_page'] = page
+            try:
+                payload = self._get(request, LINE_UTILS_ENDPOINT, params)
+            except ServiceError:
+                break
+            envelope = payload.get('work_breakdown') if isinstance(payload, dict) else None
+            found = rows(payload, 'work_breakdown')
+            if not found:
+                break
+            collected.extend(row for row in found if isinstance(row, dict))
+            total = envelope.get('count') if isinstance(envelope, dict) else None
+            if not isinstance(total, int) or len(collected) >= total:
+                break
+
+        return [
+            {
+                'code': str(row.get('code') or ''),
+                'name': str(row.get('name') or row.get('code') or ''),
+                'work_type': str(row.get('work_type__work_type')
+                                 or row.get('work_type_name') or ''),
+            }
+            for row in collected if row.get('code')
+        ]
 
 
 class BOQExtractionCommitView(_OwnedExtractionView):
@@ -312,6 +362,26 @@ class BOQExtractionCommitView(_OwnedExtractionView):
         header, problem = self._header_for(request, extraction, supplied)
         if problem:
             return problem
+
+        # Work type and work breakdown are mandatory on a BOQ line. ERP does
+        # not enforce it (the field is optional there for data migration), so
+        # it is enforced here, on the rows actually being sent.
+        fallback = (supplied.get('work_breakdown_code') or '').strip()
+        missing = 0
+        for row in rows:
+            code = str(row.get('work_breakdown_code') or '').strip() or fallback
+            if code:
+                row['work_breakdown_code'] = code
+            else:
+                missing += 1
+        if missing:
+            return Response(
+                {'error': f'{missing} line item(s) have no work type and work '
+                          f'breakdown chosen. Every BOQ line needs one before '
+                          f'it can be imported.',
+                 'missing_work_breakdown': missing},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         payload = {
             'spec': 'boq-item',

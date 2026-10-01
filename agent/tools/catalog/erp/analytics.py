@@ -36,8 +36,13 @@ import logging
 
 from ...registry import Scope, ToolSpec, register_tool
 from ...results import denied, empty, invalid, ok, unavailable
+from .._company import COMPANY_ARGUMENT
 from .._erp_http import get
 from .._erp_http import money as _money
+from ._scope import (
+    CompanyAmbiguous, CompanyUnavailable, companies_for, company_problem,
+    resolve_company,
+)
 
 logger = logging.getLogger('nexora_ai.agent')
 
@@ -732,8 +737,31 @@ def query_erp_dataset(arguments, context):
                 missing_permissions=tuple(f'{f}:{a}' for f, a in requires),
             )
 
+    # Their own company unless they named another. Resolved against ERP's own
+    # company list (a UUID, not HRM's integer id) -- see `_scope`.
+    params = {'dataset': erp_key}
+    covering = ''
     try:
-        payload = get('/api/ai-access/query/', context, {'dataset': erp_key})
+        companies = companies_for(context)
+        if len(companies) > 1:
+            company_id = resolve_company(context, arguments.get('company'))
+            params['company_id'] = company_id
+            chosen = next((c for c in companies if c['id'] == company_id), {})
+            covering = (
+                f"These figures are for {chosen.get('name', 'one company')} only. "
+                f"Say which company in a few words. The user has access to others "
+                f"and can ask for one by name."
+            )
+    except CompanyAmbiguous as exc:
+        return company_problem(exc)
+    except CompanyUnavailable:
+        # The company list could not be read. Ask anyway, unscoped, as before:
+        # ERP answers a single-company caller, and tells a multi-company one
+        # that it needs a company.
+        pass
+
+    try:
+        payload = get('/api/ai-access/query/', context, params)
     except Exception:
         logger.warning("query_erp_dataset(%s) failed", name)
         return unavailable(
@@ -767,7 +795,7 @@ def query_erp_dataset(arguments, context):
         return empty(f"No {label.lower()} data available.")
 
     text, result_data = formatted
-    return ok(text, data=result_data)
+    return ok(text, data=result_data, note=covering)
 
 
 register_tool(ToolSpec(
@@ -835,9 +863,16 @@ register_tool(ToolSpec(
         "Each asks the caller to pick a company first if they hold more "
         "than one, and each is refused by name if the caller lacks that "
         "dataset's specific permission, even though the tool itself may "
-        "still be offered."
+        "still be offered.\n\n"
+        "These are company-level summaries. They are NOT for one record named "
+        "by its code: for a BOQ (BOQH-...) or its line items use boq_summary, "
+        "for a BOQ line's budget or budget items (BOQI-...) use "
+        "budget_status, and for a catalogue item use search_catalogue_items."
     ),
     summary='Look up a governed ERP finance, inventory or procurement dataset',
+    # It reads ERP. Left unset this defaulted to 'hrm', so an ERP outage on
+    # this tool was reported to the user as HRM not responding.
+    service='erp',
     parameters={
         'type': 'object',
         'properties': {
@@ -846,6 +881,7 @@ register_tool(ToolSpec(
                 'enum': list(_DATASETS.keys()),
                 'description': 'Which ERP dataset to look up.',
             },
+            'company': COMPANY_ARGUMENT,
         },
         'required': ['dataset'],
     },

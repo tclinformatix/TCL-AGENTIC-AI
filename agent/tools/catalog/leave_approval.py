@@ -47,9 +47,10 @@ from agent.interactions import (
 )
 
 from ..registry import Confirm, Scope, ToolSpec, register_tool
-from ..results import empty, invalid, ok, proposed, unavailable
+from ..results import empty, invalid, layout, ok, proposed, unavailable
 from ._http import (DAYS, END, LEAVE_TYPE, PERSON, START, clean, get,
-                    merged, name, post, pretty_range, rows, value)
+                    merged, name, post, pretty_range, resolve_date, rows,
+                    value)
 
 QUEUE = '/api/service_leave_management/approvals/pending-approvals/'
 MANAGE = '/api/service_leave_management/leave-management'
@@ -254,6 +255,25 @@ def _describe(row):
     )
 
 
+def _queue_table(title, found):
+    """Leave requests as rows, for a list long enough to need columns."""
+    if len(found) < 2:
+        return None
+    return layout(
+        title=title,
+        facts=[('Requests', len(found))],
+        columns=('Employee', 'Leave type', 'Dates', 'Days'),
+        align=('', '', '', 'right'),
+        rows=[
+            (name(row, *PERSON, fallback='An employee'),
+             name(row, *LEAVE_TYPE, fallback='Leave'),
+             pretty_range(value(row, *START), value(row, *END)),
+             clean(value(row, *DAYS)))
+            for row in found
+        ],
+    )
+
+
 def _ids(row):
     """``(approval_id, leave_request_id)`` from a queue row.
 
@@ -346,6 +366,7 @@ def pending_leave_approvals(arguments, context):
               'useful.') if later else '',
         data=mine,
         references=links.references(*chips, links.approval_queue()),
+        display=_queue_table('Waiting for your approval', mine),
     )
 
 
@@ -417,6 +438,32 @@ def _pick_one(context, arguments, verb, stage_argument='approval_id'):
             )
         found = matches
 
+    # A date the user gave picks the request, and is never traded for another.
+    # "Reject Shanto's leave on 8 October" used to open a card for his leave of
+    # 24-27 September -- the one request of his the queue held that this
+    # approver could act on -- with nothing but the dates on the card to say
+    # it was not the one that was asked for.
+    if arguments.get('date'):
+        day, date_problem = resolve_date(arguments.get('date'))
+        if date_problem:
+            return None, None, invalid(date_problem)
+        on_that_day = [
+            row for row in found
+            if str(value(row, *START))[:10] <= day <= str(value(row, *END))[:10]
+        ]
+        if not on_that_day:
+            theirs = '; '.join(_describe(row) for row in found[:6])
+            return None, None, empty(
+                f'No request covering {pretty_range(day, day)} is waiting for '
+                f'the user to {verb}'
+                + (f' from {asked}' if asked else '') + '.',
+                note=(f'What is waiting: {theirs}. Say the request for that '
+                      f'date is not in their queue, and name these only as '
+                      f'what IS there. Do NOT open a card for a different date.'),
+                references=(links.approval_queue(),),
+            )
+        found = on_that_day
+
     # Whose turn it is, not merely whose name is on it. A row the caller cannot
     # act on yet is a card whose button HRM answers with a 400.
     ready = [row for row in found if _actionable(row)]
@@ -433,7 +480,7 @@ def _pick_one(context, arguments, verb, stage_argument='approval_id'):
         )
     found = ready
 
-    if asked and len(found) == 1:
+    if (asked or arguments.get('date')) and len(found) == 1:
         return found[0], None, None
 
     # Ask which one. Answering re-enters the preview with the approval id set,
@@ -560,6 +607,8 @@ def reject_leave_preview(arguments, context):
         fields=(
             Field('comments', 'Reason for rejecting', type='textarea',
                   required=True,
+                  # What they already said, so it is not asked for twice.
+                  value=(str(arguments.get('reason') or '').strip() or None),
                   placeholder='Why this is being rejected'),
         ),
         options=(Option('reject', 'Reject request', Variant.DANGER),),
@@ -810,6 +859,13 @@ register_tool(ToolSpec(
                     "Leave it out and they will be shown the queue to pick from."
                 ),
             },
+            'date': {
+                'type': 'string',
+                'description': (
+                    'A date the leave covers, when the user gave one. It picks '
+                    'that request and no other.'
+                ),
+            },
         },
         'required': [],
     },
@@ -847,6 +903,17 @@ register_tool(ToolSpec(
                     "Whose request, by name or employee id, if the user said. "
                     "Leave it out and they will be shown the queue to pick from."
                 ),
+            },
+            'date': {
+                'type': 'string',
+                'description': (
+                    'A date the leave covers, when the user gave one. It picks '
+                    'that request and no other.'
+                ),
+            },
+            'reason': {
+                'type': 'string',
+                'description': 'The reason for rejecting, if the user gave one.',
             },
         },
         'required': [],

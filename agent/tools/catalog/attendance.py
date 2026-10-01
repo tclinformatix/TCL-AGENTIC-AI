@@ -10,7 +10,7 @@ import logging
 from datetime import date
 
 from ..registry import Scope, ToolSpec, register_tool
-from ..results import empty, ok, unavailable
+from ..results import empty, layout, ok, unavailable
 from ._http import get
 
 
@@ -43,7 +43,7 @@ def attendance_today(arguments, context):
 
     access = context.access
     totals = {'present': 0, 'absent': 0, 'late': 0, 'on_leave': 0, 'expected': 0}
-    per_location, failures = [], []
+    per_location, failures, table = [], [], []
 
     for location_id in location_ids:
         try:
@@ -75,6 +75,8 @@ def attendance_today(arguments, context):
         totals['on_leave'] += on_leave
         totals['expected'] += expected
 
+        table.append((access.location_name(location_id), present, absent, late,
+                      on_leave, expected))
         per_location.append(
             f'- {access.location_name(location_id)}: {present} present, '
             f'{absent} absent, {late} late, {on_leave} on leave'
@@ -103,6 +105,17 @@ def attendance_today(arguments, context):
         f"{totals['late']} late, {totals['on_leave']} on leave.\n"
         + '\n'.join(per_location) + note,
         data={'date': day, 'totals': totals},
+        # One site is a sentence; several are a table.
+        display=layout(
+            title=f'Attendance on {day}',
+            facts=[('Present', totals['present']), ('Expected', totals['expected']),
+                   ('Absent', totals['absent']), ('Late', totals['late']),
+                   ('On leave', totals['on_leave'])],
+            columns=('Location', 'Present', 'Absent', 'Late', 'On leave', 'Expected'),
+            align=('', 'right', 'right', 'right', 'right', 'right'),
+            rows=table,
+            notes=[f"No data for {', '.join(failures)}."] if failures else (),
+        ) if len(table) > 1 else None,
     )
 
 

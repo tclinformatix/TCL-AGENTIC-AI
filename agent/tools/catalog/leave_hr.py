@@ -36,7 +36,7 @@ from agent.interactions import (ON_SCREEN, Fact, Interaction, Kind, Option,
                                 Stage, Variant)
 
 from ..registry import Confirm, Scope, ToolSpec, register_tool
-from ..results import empty, invalid, ok, proposed, unavailable
+from ..results import empty, invalid, layout, ok, proposed, unavailable
 from ._http import (
     DAYS,
     END,
@@ -55,8 +55,10 @@ from ._http import (
     pretty_range,
     resolve_date,
     rows,
+    this_year,
     value,
 )
+from ._people import find_employees, label as employee_label, looks_like_id
 
 SUMMARY = '/api/dashboard/hr/leave/summary/'
 MANAGE = '/api/service_leave_management/leave-management'
@@ -238,6 +240,159 @@ def team_leave_requests(arguments, context):
         + '\n'.join(lines) + more,
         data=found,
         references=(links.approval_queue(),),
+        display=layout(
+            title=f'Leave requests{wanted}',
+            facts=[('Requests', len(found))],
+            columns=('Employee', 'Leave type', 'Dates', 'Days', 'Status'),
+            align=('', '', '', 'right', ''),
+            rows=[
+                (name(row, *PERSON, fallback='An employee'),
+                 name(row, *LEAVE_TYPE, fallback='Leave'),
+                 pretty_range(value(row, *START), value(row, *END)),
+                 clean(value(row, *DAYS)), clean(row.get('status')))
+                for row in found
+            ],
+        ) if len(found) > 1 else None,
+        # The ids are what cancel_leave_for_employee and the approve/reject
+        # tools take, and the lines above do not carry them -- asked to cancel
+        # "TCL10104's leave", the model passed 10104, the employee's number.
+        note=(
+            'Leave request ids, in the order listed above: '
+            + ', '.join(clean(row.get('id')) for row in found[:20])
+            + '. To act on one of these requests pass ITS id from this list -- '
+              'never an employee id. Do not show these ids to the user.'
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Somebody else's balance
+
+BALANCES = '/api/service_leave_management/employee-leave-balances/fetch/'
+#: HRM's own feature for the employee leave balance screen.
+BALANCE_FEATURE = 'leave-balance'
+
+
+def _days(value):
+    amount = number(value)
+    return '—' if amount is None else f'{amount:g}'
+
+
+def employee_leave_balance(arguments, context):
+    """Another employee's leave balance, by type -- what HR asks for.
+
+    ``leave_balance`` answers only for the caller, by design: it takes no
+    employee and HRM derives one from the token. So "what is Rahim's leave
+    balance?" had no tool at all, and an HR user was told theirs.
+
+    HRM's balance list does the scoping -- it returns only employees in the
+    caller's own companies and locations -- and the matching, by name or id.
+    """
+    company_id, problem = _company(context)
+    if problem:
+        return problem
+
+    who = (arguments.get('employee') or '').strip()
+    if not who:
+        return invalid(
+            'No employee was named. Ask whose leave balance they want -- a '
+            'name or an employee id -- then call this again.'
+        )
+    year = arguments.get('year') or this_year()
+
+    params = {'company_id': company_id, 'year': year, 'page_size': 100}
+    if looks_like_id(who):
+        params['employee_id'] = who
+    else:
+        params['search'] = who
+
+    payload = get(BALANCES, context, params)
+    found = rows(payload, 'balances')
+    if found is None:
+        return unavailable(
+            'HRM returned a leave balance list this assistant could not read.'
+        )
+
+    by_employee = {}
+    for row in found:
+        person = row.get('employee') if isinstance(row.get('employee'), dict) else {}
+        key = str(person.get('employee_id') or '')
+        if not key:
+            continue
+        # `search` also matches the leave type and the year, so "annual" would
+        # return everybody. Only rows whose *employee* matches are this
+        # person's.
+        if 'search' in params:
+            haystack = f"{person.get('employee_full_name') or ''} {key}".casefold()
+            if not all(part in haystack for part in who.casefold().split()):
+                continue
+        by_employee.setdefault(key, {'person': person, 'rows': []})['rows'].append(row)
+
+    if not by_employee:
+        return empty(
+            f'No leave balance for {year} was found for "{who}" among the '
+            f'employees this user can see.',
+            note='It may be a different spelling, a different year, or an '
+                 'employee outside their locations. Ask for the employee id.',
+            references=(links.balances(),),
+        )
+
+    if len(by_employee) > 1:
+        listing = '\n'.join(
+            f"- {clean(entry['person'].get('employee_full_name'))} "
+            f"({key}, {clean(entry['person'].get('employee_department'))})"
+            for key, entry in sorted(by_employee.items())[:15]
+        )
+        return ok(
+            f'{len(by_employee)} employees match "{who}":\n{listing}',
+            note='Ask which one they mean, then call this again with that '
+                 'employee id. Do not report a balance yet.',
+            references=(links.balances(),),
+        )
+
+    key, entry = next(iter(by_employee.items()))
+    person = entry['person']
+    lines, total_left = [], 0.0
+    for row in entry['rows']:
+        policy = row.get('leave_policy') if isinstance(row.get('leave_policy'), dict) else {}
+        entitled = number(row.get('leave_balance'))
+        used = number(row.get('total_used_days'))
+        carried = number(row.get('carry_forward_balance'))
+        remaining = number(row.get('available_balance'))
+        if remaining is not None:
+            total_left += remaining
+        parts = [f"{clean(policy.get('leave_type'), 'Leave')}:"]
+        if remaining is not None:
+            parts.append(f'{remaining:g} left')
+        if entitled is not None:
+            parts.append(f'of {entitled:g}')
+        if carried:
+            parts.append(f'(+{carried:g} carried forward)')
+        if used is not None:
+            parts.append(f'({used:g} used)')
+        lines.append(' '.join(parts))
+
+    return ok(
+        f"Leave balance for {clean(person.get('employee_full_name'))} ({key}) "
+        f"in {year} — {total_left:g} days remaining in total:\n"
+        + '\n'.join(f'- {line}' for line in lines),
+        note='These are this employee\'s figures, not the user\'s own. Days '
+             'awaiting approval are not deducted here.',
+        data=entry['rows'],
+        display=layout(
+            title=f"Leave balance — {clean(person.get('employee_full_name'))} ({key})",
+            facts=[('Year', year), ('Remaining', f'{total_left:g} days')],
+            columns=('Leave type', 'Left', 'Entitled', 'Used', 'Carried'),
+            align=('left', 'right', 'right', 'right', 'right'),
+            rows=[
+                [clean((row.get('leave_policy') or {}).get('leave_type'), 'Leave'),
+                 _days(row.get('available_balance')), _days(row.get('leave_balance')),
+                 _days(row.get('total_used_days')),
+                 _days(row.get('carry_forward_balance'))]
+                for row in entry['rows']
+            ],
+        ),
+        references=(links.balances(),),
     )
 
 
@@ -275,14 +430,72 @@ def _eligible_policies(context, employee_id):
     return choices, None
 
 
+def _resolve_employee(arguments, context, tool_arguments, title):
+    """``(employee_id, result)`` -- exactly one is set.
+
+    Takes an id as given, and turns a name into one. Several matches become a
+    choice card rather than a guess: applying somebody's leave to the wrong
+    Rahim is not a mistake a confirmation card reliably catches, because the
+    card would say "Rahim" too.
+    """
+    given = (arguments.get('employee_id_ref') or arguments.get('employee') or '').strip()
+    if not given:
+        return None, invalid(
+            'No employee was named. Ask the user whose leave this is -- their '
+            'name or employee id -- then call this again.'
+        )
+    if arguments.get('employee_id_ref') and looks_like_id(given):
+        return given, None
+
+    company_id, problem = _company(context)
+    if problem:
+        return None, problem
+    found, problem = find_employees(context, given, company_id)
+    if problem:
+        # The id is still usable if that is what was typed: the employee list
+        # needs its own permission, and applying leave must not depend on it.
+        if looks_like_id(given):
+            return given, None
+        return None, unavailable(problem)
+    if not found:
+        if looks_like_id(given):
+            return given, None
+        return None, invalid(
+            f'No active employee matching "{given}" was found among the '
+            f'employees this user can see.',
+            note='Tell the user this and ask for the employee id or full name.',
+        )
+    if len(found) == 1:
+        return str(found[0]['employee_id']), None
+
+    return None, proposed(
+        'Nothing has been done. More than one employee matches, and the user '
+        'has been shown them on screen to pick from. Ask which one they mean, '
+        'in one short sentence. Do NOT name or guess one.',
+        Interaction(
+            kind=Kind.CHOICE,
+            title=title,
+            summary=f'Matching "{given}"',
+            options=tuple(
+                Option(str(row['employee_id']), employee_label(row)) for row in found
+            ),
+            stage=Stage.PREVIEW,
+            option_argument='employee_id_ref',
+            arguments=tool_arguments,
+        ),
+    )
+
+
 def apply_leave_for_employee_preview(arguments, context):
     """Work out what this would be for the named employee, and ask."""
-    employee_id = (arguments.get('employee_id_ref') or '').strip()
-    if not employee_id:
-        return invalid(
-            'No employee was named. Ask the user whose leave this is, by their '
-            'employee id, then call this again.'
-        )
+    employee_id, result = _resolve_employee(
+        arguments, context,
+        {key: arguments.get(key) or '' for key in
+         ('start_date', 'end_date', 'leave_type', 'reason')},
+        title='Which employee is this leave for?',
+    )
+    if result is not None:
+        return result
 
     start, problem = resolve_date(arguments.get('start_date'))
     if problem:
@@ -431,20 +644,89 @@ def apply_leave_for_employee(arguments, context):
 # Cancelling somebody else's
 
 
+def _pending_request_of(arguments, context):
+    """The id of the one pending request this names, or a result to return."""
+    who = clean(arguments.get('employee'))
+    if not who:
+        return invalid(
+            'Neither a leave request nor an employee was named.',
+            note='Ask whose leave request should be cancelled.',
+        )
+
+    company_id, problem = _company(context)
+    if problem:
+        return problem
+    params = {'company_id': company_id, 'status': 'Pending', 'search': who}
+    try:
+        found = rows(get(f'{MANAGE}/fetch/', context, params), 'requests')
+    except Exception:
+        found = None
+    if found is None:
+        return unavailable(
+            'The pending leave requests could not be read, so nothing has been '
+            'cancelled.'
+        )
+
+    if arguments.get('date'):
+        wanted, problem = resolve_date(arguments['date'])
+        if problem:
+            return invalid(problem)
+        on_that_day = [
+            row for row in found
+            if str(value(row, *START))[:10] <= wanted <= str(value(row, *END))[:10]
+        ]
+        found = on_that_day or found
+
+    if not found:
+        return empty(
+            f'{who} has no pending leave request, so there is nothing to cancel. '
+            f'Only a pending request can be cancelled.'
+        )
+    if len(found) == 1:
+        return found[0].get('id')
+
+    return proposed(
+        'Nothing has been cancelled. The user is being shown the pending '
+        'requests to choose from. Ask which one they mean.',
+        Interaction(
+            kind=Kind.CHOICE,
+            title='Which request should be cancelled?',
+            options=tuple(
+                Option(
+                    str(row.get('id')),
+                    f"{name(row, *PERSON, fallback='Employee')} · "
+                    f"{name(row, *LEAVE_TYPE, fallback='Leave')} · "
+                    f"{pretty_range(value(row, *START), value(row, *END))}",
+                )
+                for row in found[:12]
+            ),
+            # Picking one shows its details for confirmation.
+            stage=Stage.PREVIEW,
+            option_argument='leave_request_id',
+        ),
+    )
+
+
 def cancel_leave_for_employee_preview(arguments, context):
     request_id = arguments.get('leave_request_id')
     if not request_id:
-        return invalid(
-            'No leave request was named. Show the user the list first, then '
-            'call this with the id of the one they mean.'
-        )
+        # "Cancel TCL10104's leave" names a person, not a request. Their
+        # pending requests are looked up and, when there is more than one, the
+        # user picks -- the model is never left to produce an id it was not
+        # given, which is how the employee's own number got sent as one.
+        picked = _pending_request_of(arguments, context)
+        if not isinstance(picked, (int, str)):
+            return picked
+        request_id = picked
 
     try:
         payload = get(f'{MANAGE}/{request_id}/detail/', context) or {}
     except Exception:
         return unavailable(
             'That leave request could not be read, so nothing has been '
-            'cancelled.'
+            'cancelled.',
+            note='If the id did not come from the leave list, call this again '
+                 'with the employee instead of an id.',
         )
 
     body = payload.get('data') if isinstance(payload.get('data'), dict) else payload
@@ -594,11 +876,51 @@ register_tool(ToolSpec(
 ))
 
 register_tool(ToolSpec(
+    name='employee_leave_balance',
+    description=(
+        "Read ANOTHER employee's leave balance by leave type — remaining, "
+        "entitled, used and carried forward. Use this when HR or a manager "
+        "asks about somebody else's leave balance, by that person's name or "
+        "employee id. For the user's own balance, use leave_balance."
+    ),
+    summary="Check another employee's leave balance",
+    parameters={
+        'type': 'object',
+        'properties': {
+            'employee': {
+                'type': 'string',
+                'description': (
+                    "The employee's name as the user said it, or their "
+                    "employee id (e.g. TCL10104)."
+                ),
+            },
+            'year': {
+                'type': 'integer',
+                'description': 'The leave year. Defaults to the current year.',
+            },
+        },
+        'required': ['employee'],
+    },
+    handler=employee_leave_balance,
+    requires=((BALANCE_FEATURE, 'view'),),
+    scope=Scope.LOCATION,
+    triggers=('balance', 'leave', 'remaining', 'left', 'employee', 'entitlement'),
+    phrases=('leave balance of', 'leave balance for', "'s leave balance",
+             'his leave balance', 'her leave balance', 'their leave balance',
+             'how many leave days does', 'how much leave does'),
+    denied_hint=(
+        "You do not have permission to see other employees' leave balances. "
+        "Your Nexora administrator can grant you leave-balance:view."
+    ),
+))
+
+register_tool(ToolSpec(
     name='apply_leave_for_employee',
     description=(
-        "Start a leave request on behalf of another employee. Use this only "
-        "when the user is applying for somebody else's leave and has named that "
-        "employee. For their own leave, use apply_for_leave.\n\n"
+        "Start a leave request on behalf of another employee -- what HR does "
+        "when somebody cannot apply themselves. Use this whenever the user is "
+        "applying for somebody else's leave and has named that person, by "
+        "name or by employee id. For their own leave, use apply_for_leave.\n\n"
         "This does NOT submit anything on its own. It shows the user the "
         "details and asks them to confirm."
     ),
@@ -606,9 +928,13 @@ register_tool(ToolSpec(
     parameters={
         'type': 'object',
         'properties': {
-            'employee_id_ref': {
+            'employee': {
                 'type': 'string',
-                'description': "The employee's id, e.g. TCL10104.",
+                'description': (
+                    "Whose leave it is: the employee's name as the user said "
+                    "it, or their employee id (e.g. TCL10104). A name is "
+                    "looked up for you; never invent an id."
+                ),
             },
             'start_date': {
                 'type': 'string',
@@ -627,7 +953,7 @@ register_tool(ToolSpec(
                 'description': 'The reason, if the user gave one.',
             },
         },
-        'required': ['employee_id_ref', 'start_date'],
+        'required': ['employee', 'start_date'],
     },
     handler=apply_leave_for_employee,
     preview=apply_leave_for_employee_preview,
@@ -637,7 +963,8 @@ register_tool(ToolSpec(
     confirm=Confirm.ALWAYS,
     triggers=('apply', 'leave', 'behalf', 'for', 'employee', 'book', 'file'),
     phrases=('on behalf of', 'apply for leave for', 'leave for tcl',
-             'book leave for', 'file leave for'),
+             'book leave for', 'file leave for', 'apply leave for',
+             'leave on behalf', 'his leave', 'her leave', 'their leave'),
     denied_hint=(
         'You do not have permission to create leave requests for other '
         'employees. Your Nexora administrator can grant you '
@@ -660,10 +987,25 @@ register_tool(ToolSpec(
         'properties': {
             'leave_request_id': {
                 'type': 'integer',
-                'description': 'Which request, by the id shown in the leave list.',
+                'description': (
+                    'The request id, ONLY if a leave list in this conversation '
+                    'gave it. Never an employee id. Leave it out otherwise and '
+                    'pass employee instead.'
+                ),
+            },
+            'employee': {
+                'type': 'string',
+                'description': (
+                    'Whose request: their employee id (TCL10104) or name, as '
+                    'the user said it. Their pending requests are looked up.'
+                ),
+            },
+            'date': {
+                'type': 'string',
+                'description': 'A date the leave covers, if the user gave one.',
             },
         },
-        'required': ['leave_request_id'],
+        'required': [],
     },
     handler=cancel_leave_for_employee,
     preview=cancel_leave_for_employee_preview,

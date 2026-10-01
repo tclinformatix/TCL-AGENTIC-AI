@@ -22,6 +22,8 @@ Three outcomes, and the third is the one that matters:
   is built on it. `_match_policy` already applies this rule to leave types, and
   a project is a great deal more expensive to get wrong.
 """
+import re
+
 from .._erp_http import clean, get, rows
 
 PROJECTS = '/api/project-management/projects/fetch-projects/'
@@ -44,6 +46,57 @@ def _looks_like_code(row, wanted):
     return clean(row.get('project_code')).lower() == wanted
 
 
+_SEPARATORS = re.compile(r'[\s_\-/]+')
+#: Words people add that the project's own name often does not carry.
+_FILLER = frozenset({'project', 'the', 'site'})
+
+
+def _key(text):
+    """A name with its separators and case flattened: ``shanto sqa project``."""
+    return ' '.join(_SEPARATORS.split(clean(text).lower())).strip()
+
+
+def search_projects(context, company_id, term, page_size=50, fetch=None):
+    """Projects matching ``term`` the way a person would expect, or ``None``.
+
+    ERP's search is a plain substring match, so "Shanto SQA" does not find
+    "Shanto_SQA Project" -- a space is not an underscore -- and a project
+    somebody could see in the list was reported as not existing. When the
+    exact text finds nothing, the most distinctive word is searched for
+    instead and the results are kept only if every word the user said is in
+    the name, whatever sits between them.
+    """
+    read = fetch or get
+
+    def fetch(search):
+        return rows(read(PROJECTS, context, {
+            'company_id': company_id, 'search': search, 'page_size': page_size,
+        }), 'projects')
+
+    found = fetch(term)
+    if found is None or found:
+        return found
+
+    words = [w for w in _key(term).split() if w not in _FILLER]
+    if not words:
+        return found
+    wanted = set(words)
+    for probe in sorted(words, key=len, reverse=True)[:2]:
+        if len(probe) < 3:
+            continue
+        candidates = fetch(probe)
+        if candidates is None:
+            return None
+        kept = [
+            row for row in candidates
+            if wanted <= set(_key(f"{row.get('project_name')} {row.get('short_name')} "
+                                  f"{row.get('project_code')}").split())
+        ]
+        if kept:
+            return kept
+    return []
+
+
 def resolve_project(context, company_id, wanted):
     """The project code for what the user said, or raise :class:`ProjectProblem`.
 
@@ -57,10 +110,7 @@ def resolve_project(context, company_id, wanted):
                  'them, then call this again.',
         )
 
-    payload = get(PROJECTS, context, {
-        'company_id': company_id, 'search': term, 'page_size': 50,
-    })
-    found = rows(payload, 'projects')
+    found = search_projects(context, company_id, term)
     if found is None:
         raise ProjectProblem(
             'ERP returned a project list this assistant could not read, so '

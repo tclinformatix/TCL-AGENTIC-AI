@@ -299,6 +299,16 @@ UNITS = {'uom': {'count': 2, 'next': None, 'results': [
     {'id': 'uom-1', 'symbol': 'Cum', 'name': 'Cubic metre'},
     {'id': 'uom-2', 'symbol': 'Sqm', 'name': 'Square metre'},
 ]}}
+#: Work breakdowns, each under a work type. Mandatory on a BOQ line: the BOQ
+#: screen requires both, and the assistant's card holds the same line.
+BREAKDOWNS = {'work_breakdown': {'count': 3, 'next': None, 'results': [
+    {'id': 11, 'code': 'WB-011', 'name': 'Pile cap', 'work_type_id': 1,
+     'work_type__work_type': 'Civil'},
+    {'id': 12, 'code': 'WB-012', 'name': 'Brick work', 'work_type_id': 1,
+     'work_type__work_type': 'Civil'},
+    {'id': 21, 'code': 'WB-021', 'name': 'Wiring', 'work_type_id': 2,
+     'work_type__work_type': 'Electrical'},
+]}}
 
 
 class CreateBOQItemTests(SimpleTestCase):
@@ -310,7 +320,7 @@ class CreateBOQItemTests(SimpleTestCase):
     lands on the wrong BOQ.
     """
 
-    def _preview(self, arguments, payloads=(BOQS, UNITS), projects=None):
+    def _preview(self, arguments, payloads=(BOQS, UNITS, BREAKDOWNS), projects=None):
         with mock.patch.object(_scope, 'companies_for', return_value=ONE_COMPANY):
             with mock.patch.object(_find, 'get',
                                    return_value=projects or ONE_PROJECT):
@@ -332,7 +342,7 @@ class CreateBOQItemTests(SimpleTestCase):
         with mock.patch.object(_scope, 'companies_for', return_value=ONE_COMPANY):
             with mock.patch.object(_find, 'get', return_value=ONE_PROJECT):
                 with mock.patch.object(create, 'get',
-                                       side_effect=[BOQS, UNITS]) as got:
+                                       side_effect=[BOQS, UNITS, BREAKDOWNS]) as got:
                     create.create_boq_item_preview(self._args(), a_context())
         self.assertEqual(got.call_args_list[0][0][2]['project_code'],
                          'RVT-abc-1')
@@ -356,6 +366,59 @@ class CreateBOQItemTests(SimpleTestCase):
     def test_nothing_is_written_by_the_preview(self):
         self.assertEqual(self._preview(self._args()).status, Status.PROPOSED)
 
+    def test_work_breakdown_is_a_required_field_on_the_card(self):
+        """The BOQ screen will not save a line without a work type and work
+        breakdown. The assistant used to, because ERP itself does not check."""
+        card = self._preview(self._args()).interaction
+        breakdown = field(card, 'work_breakdown')
+        self.assertTrue(breakdown.required)
+        self.assertEqual([o.label for o in breakdown.options], [
+            'Pile cap (WB-011) — Civil', 'Brick work (WB-012) — Civil',
+            'Wiring (WB-021) — Electrical',
+        ])
+        self.assertIsNone(breakdown.value)
+        self.assertTrue(field(card, 'description').required)
+
+    def test_a_breakdown_the_user_named_is_preselected(self):
+        card = self._preview(self._args(work_breakdown='brick work')).interaction
+        self.assertEqual(field(card, 'work_breakdown').value, '12')
+
+    def test_a_work_type_alone_does_not_guess_between_its_breakdowns(self):
+        card = self._preview(self._args(work_type='Civil')).interaction
+        self.assertIsNone(field(card, 'work_breakdown').value)
+        card = self._preview(self._args(work_type='Electrical')).interaction
+        self.assertEqual(field(card, 'work_breakdown').value, '21')
+
+    def test_a_project_with_no_breakdowns_cannot_get_a_line(self):
+        none = {'work_breakdown': {'count': 0, 'next': None, 'results': []}}
+        result = self._preview(self._args(), (BOQS, UNITS, none))
+        self.assertEqual(result.status, Status.INVALID)
+        self.assertIn('work breakdown', result.text)
+
+    def test_the_breakdowns_asked_for_are_this_projects(self):
+        with mock.patch.object(_scope, 'companies_for', return_value=ONE_COMPANY):
+            with mock.patch.object(_find, 'get', return_value=ONE_PROJECT):
+                with mock.patch.object(create, 'get',
+                                       side_effect=[BOQS, UNITS, BREAKDOWNS]) as got:
+                    create.create_boq_item_preview(self._args(), a_context())
+        params = got.call_args_list[2][0][2]
+        self.assertEqual(params['work_breakdown'], 'true')
+        self.assertEqual(params['project_code'], 'RVT-abc-1')
+
+    def test_a_list_longer_than_one_page_is_read_to_the_end(self):
+        """ERP's utils lists page at twenty. The twenty-first breakdown used
+        to be unreachable."""
+        first = {'work_breakdown': {'count': 21, 'next': 'x', 'results': [
+            {'id': n, 'code': f'WB-{n}', 'name': f'Breakdown {n}',
+             'work_type__work_type': 'Civil'} for n in range(1, 21)]}}
+        second = {'work_breakdown': {'count': 21, 'next': None, 'results': [
+            {'id': 21, 'code': 'WB-21', 'name': 'Twenty-first',
+             'work_type__work_type': 'Civil'}]}}
+        card = self._preview(self._args(work_breakdown='twenty-first'),
+                             (BOQS, UNITS, first, second)).interaction
+        self.assertEqual(len(field(card, 'work_breakdown').options), 21)
+        self.assertEqual(field(card, 'work_breakdown').value, '21')
+
 
 class CreateBOQItemHandlerTests(SimpleTestCase):
 
@@ -369,9 +432,28 @@ class CreateBOQItemHandlerTests(SimpleTestCase):
     def _args(self, **extra):
         base = {'company_id': 'erp-uuid-1', 'project_code': 'RVT-abc-1',
                 'boq': '203', 'item_name': 'RCC works in pile cap',
-                'quantity': '120.5', 'unit': 'uom-1'}
+                'quantity': '120.5', 'unit': 'uom-1', 'work_breakdown': '11'}
         base.update(extra)
         return base
+
+    def test_the_work_breakdown_is_sent(self):
+        payload, _ = self._post(self._args())
+        self.assertEqual(payload['work_breakdown'], '11')
+
+    def test_a_line_with_no_work_breakdown_is_never_posted(self):
+        """ERP would accept it -- the field is optional there, for data
+        migration -- which is exactly why this side has to refuse."""
+        with mock.patch.object(create, 'post') as posted:
+            result = create.create_boq_item(self._args(work_breakdown=''), a_context())
+        posted.assert_not_called()
+        self.assertEqual(result.status, Status.INVALID)
+        self.assertIn('work breakdown', result.text)
+
+    def test_the_description_defaults_to_the_item_name(self):
+        payload, _ = self._post(self._args())
+        self.assertEqual(payload['description'], 'RCC works in pile cap')
+        payload, _ = self._post(self._args(description='M30, pumped'))
+        self.assertEqual(payload['description'], 'M30, pumped')
 
     def test_it_sends_the_serializers_own_field_names(self):
         """`boq_header` and `unit`, not `boq_header_code` and `unit_code`.
@@ -451,7 +533,7 @@ class SingleBOQIsPreselectedTests(SimpleTestCase):
         it is a default rather than a decision made behind their back."""
         with mock.patch.object(_scope, 'companies_for', return_value=ONE_COMPANY):
             with mock.patch.object(_find, 'get', return_value=ONE_PROJECT):
-                with mock.patch.object(create, 'get', side_effect=[BOQS, UNITS]):
+                with mock.patch.object(create, 'get', side_effect=[BOQS, UNITS, BREAKDOWNS]):
                     card = create.create_boq_item_preview(
                         {'project': 'purbachal', 'item_name': 'RCC works',
                          'quantity': '1'}, a_context()).interaction

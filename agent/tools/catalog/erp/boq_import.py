@@ -227,8 +227,11 @@ register_tool(ToolSpec(
     description=(
         "Read a BOQ out of a document the user attached — a PDF (including a "
         "scan), a Word .docx or an Excel .xlsx — and prepare its line items "
-        "for import. Use this whenever the user attaches a BOQ, or asks you to "
-        "read, import or set up a BOQ from a file.\n\n"
+        "for import. Use this ONLY when the user asks to import, load or set "
+        "up a BOQ from a file. An attached file is not a request to import "
+        "it: for a question about a document -- including one about a BOQ "
+        "document, such as its total or what an item costs -- answer from the "
+        "file's text instead.\n\n"
         "This does NOT import anything. It counts the pages and asks the user "
         "to confirm, then reads the document and shows them the line items to "
         "check. On that screen they pick the project and the WORK the lines "
@@ -259,9 +262,10 @@ register_tool(ToolSpec(
     mutating=True,
     confirm=Confirm.ALWAYS,
     reads_documents=True,
-    triggers=('boq', 'import', 'read', 'upload', 'attached', 'document',
-              'file', 'pdf', 'excel', 'spreadsheet', 'scan'),
+    # Words about BOQs and importing, not words about files: "this pdf" and
+    # "read the attached" describe every document anybody sends.
+    triggers=('boq', 'import', 'upload', 'bill', 'quantities'),
     phrases=('read this boq', 'import the boq', 'import this boq',
-             'bill of quantity', 'boq document', 'read the attached',
-             'set this up as a boq', 'from this file', 'this pdf'),
+             'bill of quantity', 'boq document', 'set this up as a boq',
+             'upload the boq', 'upload this boq'),
 ))

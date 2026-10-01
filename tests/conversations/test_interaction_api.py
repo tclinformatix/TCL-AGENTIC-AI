@@ -78,6 +78,27 @@ class InteractionAccessTests(AuthenticatedAPITestCase):
         self.assertEqual(self.interaction.status,
                          PendingInteraction.Status.CANCELLED)
 
+    def test_a_long_option_id_does_not_overflow_the_key(self):
+        """`cancel_request`, `approve_selected` and a BOQ line code are all
+        longer than `decline`. The browser used to build the key from the card
+        id, the option id and a timestamp, which passed 64 characters for
+        those and was refused -- shown to the user as "(400)"."""
+        key = f'{self.interaction.id}-approve_selected-1759300000000'
+        self.assertGreater(len(key), 64)
+        response = self._post({'option_id': 'decline', 'idempotency_key': key})
+        self.assertEqual(response.status_code, 200)
+
+    def test_an_unreadable_response_says_why_under_error(self):
+        """The browser reads one key. A bare field dict reached the user as a
+        status code."""
+        response = self._post({'option_id': 'decline',
+                               'idempotency_key': 'k' * 200})
+        self.assertEqual(response.status_code, 400)
+        body = response.json()
+        self.assertIn('error', body)
+        self.assertIsInstance(body['error'], str)
+        self.assertIn('idempotency key', body['error'])
+
     def test_another_users_card_is_not_found(self):
         """Not merely refused. A 403 would confirm the id exists."""
         theirs = PendingInteraction.objects.create(

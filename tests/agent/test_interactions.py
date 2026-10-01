@@ -467,7 +467,42 @@ class NarrationTests(SimpleTestCase):
         shown += ''.join(gate.finish())
 
         self.assertNotIn("I've applied", shown)
-        self.assertIn('has not happened yet', shown)
+        self.assertIn('Nothing has been done yet', shown)
+        # One calm line beside a card -- not a retraction and a menu.
+        self.assertNotIn('Let me correct that', shown)
+        self.assertNotIn('What I can do for you', shown)
+
+    def test_saying_nothing_has_happened_is_not_a_claim_that_it_did(self):
+        """The honest sentence about a card, arriving a few characters at a
+        time: the words that make it a denial are streamed before the verb."""
+        ledger = self._ledger([
+            ('bulk_leave_decision', proposed('Ask them.', a_card())),
+        ])
+        for said in (
+            'Select the requests you want to approve. Nothing has been approved yet.',
+            'Please pick a line. No budget item has been added.',
+            'The request has not yet been submitted.',
+            'Nothing will be saved until you confirm it.',
+        ):
+            with self.subTest(said):
+                gate = ClaimGate(ledger)
+                shown = ''
+                for index in range(0, len(said), 4):
+                    shown += ''.join(gate.feed(said[index:index + 4]))
+                shown += ''.join(gate.finish())
+                self.assertEqual(shown, said)
+
+    def test_a_claim_after_a_denial_is_still_caught(self):
+        ledger = self._ledger([
+            ('apply_for_leave', proposed('Ask them.', a_card())),
+        ])
+        gate = ClaimGate(ledger)
+        said = "Nothing was wrong with the dates. I've submitted the request for you. "
+        shown = ''
+        for index in range(0, len(said), 4):
+            shown += ''.join(gate.feed(said[index:index + 4]))
+        shown += ''.join(gate.finish())
+        self.assertNotIn('submitted the request', shown)
 
     def test_a_proposal_does_let_the_assistant_offer(self):
         """"Shall I submit this?" and "I'll put that in once you confirm" are

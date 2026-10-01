@@ -270,7 +270,10 @@ LLM_API_KEY = os.environ.get('LLM_API_KEY', '')
 LLM_CONNECT_TIMEOUT = _as_int(os.environ.get('LLM_CONNECT_TIMEOUT'), 10)
 LLM_REQUEST_TIMEOUT = _as_int(os.environ.get('LLM_REQUEST_TIMEOUT'), 180)
 
-LLM_MAX_TOKENS = _as_int(os.environ.get('LLM_MAX_TOKENS'), 1024)
+# 4096, up from 1024. A reply that lists a BOQ's lines with quantity, rate and
+# total is past a thousand tokens before it is halfway down, and a reply cut
+# there reads as the assistant not knowing the rest.
+LLM_MAX_TOKENS = _as_int(os.environ.get('LLM_MAX_TOKENS'), 4096)
 LLM_TEMPERATURE = float(os.environ.get('LLM_TEMPERATURE', '0.2'))
 
 # How much of what earlier tool calls found is replayed into later prompts, so
@@ -282,7 +285,7 @@ LLM_TEMPERATURE = float(os.environ.get('LLM_TEMPERATURE', '0.2'))
 NEXORA_AI_CARRIED_FINDING_TURNS = _as_int(
     os.environ.get('NEXORA_AI_CARRIED_FINDING_TURNS'), 3)
 NEXORA_AI_CARRIED_FINDING_CHARS = _as_int(
-    os.environ.get('NEXORA_AI_CARRIED_FINDING_CHARS'), 1500)
+    os.environ.get('NEXORA_AI_CARRIED_FINDING_CHARS'), 6000)
 
 # How many of the conversation's own confirmation cards are described back to
 # the model. Without this it cannot see what it proposed -- the details are on
@@ -294,7 +297,7 @@ NEXORA_AI_CARRIED_CARD_COUNT = _as_int(
 # How many prior messages are replayed to the model. Bounded on purpose: a
 # conversation that grows without limit would grow its own prompt cost without
 # limit, and on a self-hosted model that cost is your CPU.
-LLM_MAX_CONTEXT_MESSAGES = _as_int(os.environ.get('LLM_MAX_CONTEXT_MESSAGES'), 20)
+LLM_MAX_CONTEXT_MESSAGES = _as_int(os.environ.get('LLM_MAX_CONTEXT_MESSAGES'), 40)
 
 # How much the configured model is trusted with: how many tools it is offered
 # at once, how many tool rounds a turn may take, whether a tool may write.
@@ -367,8 +370,10 @@ NEXORA_AI_SYSTEM_PROMPT = os.environ.get('NEXORA_AI_SYSTEM_PROMPT') or (
     "procurement and project features of Nexora.\n"
     "Answer in a few short sentences, in plain language, without technical "
     "jargon. Never invent data: if you do not know something or cannot reach "
-    "the system that holds it, say so plainly. Always confirm with the user "
-    "before taking an action that changes their records."
+    "the system that holds it, say so plainly. Nothing in the user's records "
+    "changes until they confirm it on the card you show them, so when they ask "
+    "for a change, prepare it with the tool rather than asking permission "
+    "first."
 )
 
 # The honesty rules that go with it live in agent/prompts.py rather than here,
@@ -537,24 +542,38 @@ NEXORA_AI_NAVIGATE_DELAY_MS = _as_int(os.environ.get('NEXORA_AI_NAVIGATE_DELAY_M
 MAX_UPLOAD_BYTES = _as_int(os.environ.get('MAX_UPLOAD_BYTES'), 10 * 1024 * 1024)
 MAX_ATTACHMENTS_PER_MESSAGE = _as_int(os.environ.get('MAX_ATTACHMENTS_PER_MESSAGE'), 5)
 
-# An allowlist, not a blocklist. A file whose type is not named here is
-# refused, because the alternative is guessing at bytes a user uploaded.
+# An allowlist, not a blocklist. These are the kinds `conversations.uploads`
+# can recognise FROM THE BYTES -- the browser's Content-Type is never
+# consulted. 'text/plain' is every file that is text: code, HTML, JSON and
+# logs are stored and served as plain text, never as something that runs.
+# Archives, programs and macro files are refused before this list is reached.
 ALLOWED_UPLOAD_TYPES = _as_list(os.getenv('ALLOWED_UPLOAD_TYPES')) or [
     'application/pdf',
     'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
     'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    'application/msword',
     'application/vnd.ms-excel',
+    'application/vnd.ms-powerpoint',
     'text/plain',
     'text/csv',
     'text/markdown',
     'image/png',
     'image/jpeg',
     'image/webp',
+    'image/gif',
 ]
 
 # Extracted attachment text injected into a prompt is bounded for the same
 # reason context is: a 200-page PDF must not become a 200-page prompt.
 MAX_EXTRACTED_TEXT_CHARS = _as_int(os.environ.get('MAX_EXTRACTED_TEXT_CHARS'), 20000)
+
+# How much of a document's text is kept, as opposed to how much is put in one
+# prompt. People attach contracts, policies and reports to ask about them, not
+# only BOQs, and a question about page 40 cannot be answered from the first
+# 20,000 characters. The whole text is stored up to this bound and
+# `read_attachment` pages through what the prompt left out.
+MAX_STORED_ATTACHMENT_CHARS = _as_int(os.environ.get('MAX_STORED_ATTACHMENT_CHARS'), 400000)
 
 # Django's own guard, kept just under the application limit so an oversized
 # upload is refused before it is buffered rather than after.

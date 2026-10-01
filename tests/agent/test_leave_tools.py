@@ -469,6 +469,40 @@ class TheNamedPersonTests(SimpleTestCase):
         with mock.patch.object(leave_approval, 'get', return_value=self.queue):
             return leave_approval.approve_leave_preview(arguments, a_context())
 
+    # -- a date picks the request, and is never traded for another -----------
+
+    def _dated(self, approval_id, request_id, start, end):
+        row = self._row(approval_id, request_id, 'Ahsanul Amin Shanto')
+        row['leave_request_details'].update(start_date=start, end_date=end)
+        return row
+
+    def _reject(self, arguments, rows):
+        with mock.patch.object(leave_approval, 'get', return_value={'data': rows}):
+            return leave_approval.reject_leave_preview(arguments, a_context())
+
+    def test_the_request_on_the_date_they_named_is_the_one_on_the_card(self):
+        rows = [self._dated(1, 11, '2026-09-24', '2026-09-27'),
+                self._dated(2, 12, '2026-10-08', '2026-10-08')]
+        result = self._reject({'employee': 'shanto', 'date': '2026-10-08'}, rows)
+        self.assertEqual(result.interaction.arguments['approval_id'], 2)
+        self.assertIn('8 October 2026', dict(
+            (f.label, f.value) for f in result.interaction.facts)['Dates'])
+
+    def test_a_date_with_no_request_gets_no_card_for_another_date(self):
+        """Asked about 8 October, it opened a card for 24-27 September."""
+        rows = [self._dated(1, 11, '2026-09-24', '2026-09-27')]
+        result = self._reject({'employee': 'shanto', 'date': '2026-10-08'}, rows)
+        self.assertEqual(result.status, Status.EMPTY)
+        self.assertIsNone(result.interaction)
+        self.assertIn('8 October 2026', result.text)
+        self.assertIn('Do NOT open a card for a different date', result.note)
+
+    def test_a_reason_already_given_is_on_the_card(self):
+        rows = [self._dated(2, 12, '2026-10-08', '2026-10-08')]
+        result = self._reject(
+            {'employee': 'shanto', 'date': '2026-10-08', 'reason': 'Site audit that week'}, rows)
+        self.assertEqual(result.interaction.fields[0].value, 'Site audit that week')
+
     def test_a_name_that_matches_nothing_offers_no_card_at_all(self):
         result = self._preview({'employee': 'tanvir ahmed'})
         self.assertEqual(result.status, Status.EMPTY)

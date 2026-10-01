@@ -55,6 +55,8 @@ from ...evidence.record import EvidenceRecord
 from ...intent import periods
 from ..registry import Scope, ToolSpec, register_tool
 from ..results import empty, invalid, ok, unavailable
+from . import _company
+from ._erp_http import money
 from ._http import get
 
 logger = logging.getLogger('nexora_ai.agent')
@@ -124,6 +126,13 @@ def _format_my_attendance(range_, data):
     return text, {'period': range_.label, 'totals': totals}
 
 
+def _taka(value):
+    """HRM's money string (``879054.00``) the way a person reads it:
+    ``879,054.00`` -- the same form the ERP tools print. Formatted here, not
+    left to the model."""
+    return money(value or 0, fallback=str(value))
+
+
 def _format_my_payslips(range_, data):
     """The caller's own payslip history -- the most recent statement on
     file, not a period the model chose. `MyPayslipsProvider.build()` (HRM
@@ -144,7 +153,7 @@ def _format_my_payslips(range_, data):
     text = (
         f"Your most recent payslip — {latest.get('period_name')} "
         f"({latest.get('from')} to {latest.get('to')}): net pay "
-        f"{latest.get('net_salary', 0)} ({status}). "
+        f"{_taka(latest.get('net_salary'))} ({status}). "
         f"{len(periods)} payslip(s) are available to download from Nexora "
         f"under Payroll -> My Payslips."
     )
@@ -172,10 +181,10 @@ def _format_my_pay_forecast(range_, data):
     excludes = data.get('excludes') or []
     text = (
         f"Your pay forecast for {pay_period.get('name', 'the current pay period')} "
-        f"— an estimated {data.get('projected_before_tax', 0)} before tax "
-        f"(gross {data.get('gross', 0)} minus "
-        f"{data.get('attendance_deduction_total', 0)} in attendance "
-        f"deductions and {recoveries.get('total', 0)} in loan/advance "
+        f"— an estimated {_taka(data.get('projected_before_tax'))} before tax "
+        f"(gross {_taka(data.get('gross'))} minus "
+        f"{_taka(data.get('attendance_deduction_total'))} in attendance "
+        f"deductions and {_taka(recoveries.get('total'))} in loan/advance "
         f"recoveries this period). This excludes "
         f"{', '.join(e.replace('_', ' ') for e in excludes) or 'nothing else'} "
         f"-- your payslip is the final figure."
@@ -363,8 +372,8 @@ def _format_payroll_summary(range_, data):
 
     text = (
         f"Payroll summary for {company}, {period.get('name', 'the current period')} — "
-        f"{totals.get('net', '0.00')} net across {totals.get('employees', 0)} employees "
-        f"(gross {totals.get('gross', '0.00')}, deductions {totals.get('deductions', '0.00')}); "
+        f"{_taka(totals.get('net'))} net across {totals.get('employees', 0)} employees "
+        f"(gross {_taka(totals.get('gross'))}, deductions {_taka(totals.get('deductions'))}); "
         f"{disbursement.get('paid_count', 0)} paid, "
         f"{disbursement.get('unpaid_count', 0)} unpaid; "
         f"{coverage.get('missing', 0)} of {coverage.get('expected', 0)} expected "
@@ -376,30 +385,71 @@ def _format_payroll_summary(range_, data):
     }
 
 
+def _within(data, range_):
+    """``data`` with only the pay periods that fall in ``range_``.
+
+    HRM always sends the trailing twelve (`PayrollPeriodsProvider` has no
+    `ai_params`), so "this quarter" is answered by narrowing them here. A
+    copy: ``data`` may be a stored evidence row another turn will read.
+    Rows without dates cannot be placed and are kept.
+    """
+    start, end = range_.start.isoformat(), range_.end.isoformat()
+    rows = data.get('periods') or []
+    kept = [
+        row for row in rows
+        if not (row.get('start_date') and row.get('end_date'))
+        or (row['start_date'] <= end and row['end_date'] >= start)
+    ]
+    oldest = next((row.get('start_date') for row in rows if row.get('start_date')), None)
+    return {
+        **data, 'periods': kept, 'asked': range_.label,
+        'latest': rows[-1] if rows else None,
+        # The range reaches back past what HRM sends.
+        'cut_short': bool(kept and oldest and start < oldest),
+    }
+
+
 def _format_payroll_periods(range_, data):
     """A trend, not a snapshot -- the last 12 pay periods, oldest first
-    (`PayrollPeriodsProvider` has no `ai_params`, so `period`/`group_by`/
-    `compare` all do not apply, same as `payroll_summary`; `needs_company`
-    is handled by `query_dataset` before this is ever called).
+    (`PayrollPeriodsProvider` has no `ai_params`, so `group_by`/`compare` do
+    not apply, same as `payroll_summary`; `needs_company` is handled by
+    `query_dataset` before this is ever called). A `period` the caller named
+    narrows the twelve -- see `_within`.
     """
     if not data.get('periods_exist'):
         return None
 
     periods = data.get('periods') or []
-    if not periods:
-        return None
-
     company = (data.get('company') or {}).get('name', 'this company')
+    asked = data.get('asked')
+    if not periods:
+        latest = data.get('latest')
+        if not (asked and latest):
+            return None
+        return (
+            f"No pay period for {company} falls in {asked}. The most recent "
+            f"one on record is {latest.get('name')}: "
+            f"{_taka(latest.get('net'))} net, {latest.get('employees', 0)} "
+            f"employees.",
+            {'company': company, 'periods': [], 'latest': latest},
+        )
+
     lines = [
-        f"- {row.get('name')}: {row.get('net', '0.00')} net, "
+        f"- {row.get('name')}: {_taka(row.get('net'))} net, "
         f"{row.get('employees', 0)} employees, "
         f"{row.get('disbursement_rate') or 0:.0f}% disbursed"
         for row in periods
     ]
-    text = (
-        f"Payroll over the last {len(periods)} periods for {company}, "
-        f"oldest first:\n" + '\n'.join(lines)
-    )
+    if asked:
+        head = (f"Payroll for {company} in {asked} — {len(periods)} pay "
+                f"period(s), oldest first:\n")
+    else:
+        head = (f"Payroll over the last {len(periods)} periods for {company}, "
+                f"oldest first:\n")
+    text = head + '\n'.join(lines)
+    if data.get('cut_short'):
+        text += ("\nOnly the last 12 pay periods are kept here; earlier ones "
+                 "in that range are not shown.")
     return text, {'company': company, 'periods': periods}
 
 
@@ -420,11 +470,11 @@ def _format_payroll_deductions(range_, data):
 
     period = data.get('period') or {}
     company = (data.get('company') or {}).get('name', 'this company')
-    lines = [f"- {row.get('label')}: {row.get('total', '0.00')}" for row in families]
+    lines = [f"- {row.get('label')}: {_taka(row.get('total'))}" for row in families]
     text = (
         f"Payroll deductions for {company}, {period.get('name', 'the current period')} "
-        f"({data.get('total_deductions', '0.00')} total off "
-        f"{data.get('total_earnings', '0.00')} earned), in the order they're "
+        f"({_taka(data.get('total_deductions'))} total off "
+        f"{_taka(data.get('total_earnings'))} earned), in the order they're "
         f"applied:\n" + '\n'.join(lines)
     )
     return text, {
@@ -490,10 +540,10 @@ def _format_payroll_forecast(range_, data):
     text = (
         f"Payroll forecast for {company}, {next_period.get('name', 'the next period')} "
         f"(based on {base_period.get('name', 'the last settled period')}) — "
-        f"estimated {estimate.get('gross', '0.00')} gross "
-        f"({estimate.get('change', '0.00')} change{pct_text} from "
-        f"{base.get('gross', '0.00')}). Committed loan/advance recovery next "
-        f"period: {recovery.get('total', '0.00')} (a deduction from net pay, "
+        f"estimated {_taka(estimate.get('gross'))} gross "
+        f"({_taka(estimate.get('change'))} change{pct_text} from "
+        f"{_taka(base.get('gross'))}). Committed loan/advance recovery next "
+        f"period: {_taka(recovery.get('total'))} (a deduction from net pay, "
         f"not a change in cost). Not modelled: {'; '.join(not_modelled)}."
     )
     return text, {
@@ -528,21 +578,21 @@ def _format_payroll_comparison(range_, data):
     employees = movement.get('employees') or {}
 
     parts_text = '; '.join(
-        f"{p.get('label')}: {p.get('amount', '0.00')} ({p.get('count', 0)})"
+        f"{p.get('label')}: {_taka(p.get('amount'))} ({p.get('count', 0)})"
         for p in reconciliation.get('parts') or []
     )
     residual = reconciliation.get('residual')
     residual_note = (
-        f" Residual: {residual} (movement not explained by any group)."
+        f" Residual: {_taka(residual)} (movement not explained by any group)."
         if residual and residual != '0.00' else ''
     )
 
     text = (
         f"Payroll comparison for {company}: {baseline.get('name')} vs "
-        f"{comparison.get('name')} — net pay {net.get('value', '0.00')} vs "
-        f"{net.get('compare_value', '0.00')} ({net.get('change', '0.00')} "
-        f"change); gross {gross.get('value', '0.00')} vs "
-        f"{gross.get('compare_value', '0.00')}; {employees.get('value', 0)} "
+        f"{comparison.get('name')} — net pay {_taka(net.get('value'))} vs "
+        f"{_taka(net.get('compare_value'))} ({_taka(net.get('change'))} "
+        f"change); gross {_taka(gross.get('value'))} vs "
+        f"{_taka(gross.get('compare_value'))}; {employees.get('value', 0)} "
         f"employees vs {employees.get('compare_value', 0)}. Movement: "
         f"{parts_text}.{residual_note}"
     )
@@ -582,8 +632,8 @@ def _format_payroll_disbursement(range_, data):
         f"Payroll disbursement for {company}, {period.get('name', 'the current period')} "
         f"— {rate_text} disbursed ({totals.get('paid_count', 0)} of "
         f"{totals.get('employees', 0)} employees paid, "
-        f"{totals.get('paid_amount', '0.00')} of {totals.get('net', '0.00')}); "
-        f"{totals.get('outstanding', '0.00')} outstanding across "
+        f"{_taka(totals.get('paid_amount'))} of {_taka(totals.get('net'))}); "
+        f"{_taka(totals.get('outstanding'))} outstanding across "
         f"{totals.get('runs_awaiting', 0)} run(s)."
     )
 
@@ -594,7 +644,7 @@ def _format_payroll_disbursement(range_, data):
         shown = awaiting[:_AWAITING_LIMIT]
         lines = [
             f"- {row.get('name')}: {row.get('unpaid_count', 0)} unpaid, "
-            f"{row.get('outstanding', '0.00')} outstanding"
+            f"{_taka(row.get('outstanding'))} outstanding"
             for row in shown
         ]
         if len(awaiting) > _AWAITING_LIMIT:
@@ -605,15 +655,15 @@ def _format_payroll_disbursement(range_, data):
         example = ''
         if unpaid.get('rows'):
             top = unpaid['rows'][0]
-            example = f" -- e.g. {top.get('name')} ({top.get('amount', '0.00')})"
+            example = f" -- e.g. {top.get('name')} ({_taka(top.get('amount'))})"
         text += (
             f"\n{unpaid['count']} unpaid record(s) totalling "
-            f"{unpaid.get('total', '0.00')}{example}."
+            f"{_taka(unpaid.get('total'))}{example}."
         )
 
     if methods:
         method_text = '; '.join(
-            f"{m.get('label')}: {m.get('count', 0)} ({m.get('amount', '0.00')})"
+            f"{m.get('label')}: {m.get('count', 0)} ({_taka(m.get('amount'))})"
             for m in methods
         )
         text += f"\nPaid via: {method_text}."
@@ -767,6 +817,15 @@ _COMPARE_FORMATTERS = {
 _COMPARABLE = frozenset(_COMPARE_FORMATTERS)
 
 
+def _for_company(context, company_id):
+    """The same context, asking about ``company_id``."""
+    import dataclasses
+
+    if dataclasses.is_dataclass(context):
+        return dataclasses.replace(context, company_reference_id=company_id)
+    return context
+
+
 def _scope_for(context):
     """The identity `evidence.reuse.find` matches on, alongside provider and
     period. A dict, not a string, because reuse compares it by equality --
@@ -886,6 +945,16 @@ def query_dataset(arguments, context):
         'date_to': range_.end.isoformat(),
     }
 
+    # Their own company unless they named another -- see `_company`.
+    company, problem = _company.choose(context, arguments.get('company'))
+    if problem is not None:
+        return problem
+    if company.id is not None:
+        params['company'] = company.id
+        # The reuse lookup matches on scope: an answer about one company must
+        # never be served for a question about another.
+        context = _for_company(context, company.id)
+
     group_by = arguments.get('group_by')
     if group_by:
         choices = _GROUP_BY_CHOICES.get(name)
@@ -939,16 +1008,25 @@ def query_dataset(arguments, context):
             evidence=evidence,
         )
 
+    # The one payroll dataset a named period means something for: it narrows
+    # the trailing twelve. Left out, all twelve are the answer.
+    if name == 'payroll_periods' and arguments.get('period'):
+        data = _within(data, range_)
+
     if compare:
         formatted = _COMPARE_FORMATTERS[name](range_, data, compare_data or {})
     else:
         formatted = _FORMATTERS[name](range_, data)
 
+    if formatted is None and name == 'my_payslips':
+        # Not tied to a period, so "none for October" would be the wrong thing
+        # to say: there is simply none.
+        return empty("No payslip is on file for you yet.", evidence=evidence)
     if formatted is None:
         return empty(f"No {name.replace('_', ' ')} data for {range_.label}.", evidence=evidence)
 
     text, result_data = formatted
-    return ok(text, data=result_data, evidence=evidence)
+    return ok(text, data=result_data, evidence=evidence, note=company.note)
 
 
 register_tool(ToolSpec(
@@ -988,7 +1066,10 @@ register_tool(ToolSpec(
         "how many are missing a record ('payroll summary', 'how much did "
         "payroll cost'). payroll_periods: payroll cost and disbursement over "
         "the last 12 pay periods, one line per period, not a single total "
-        "('payroll trend', 'payroll over the last few months'). "
+        "('payroll trend', 'payroll over the last few months'). Leave "
+        "'period' out for all twelve; pass it ONLY when the user named a "
+        "span ('payroll this quarter' -> this_quarter, 'payroll this year' "
+        "-> this_year) to get just the pay periods inside it. "
         "payroll_deductions: what came off pay this period, family by "
         "family, in the order payroll applies them, not sorted by size "
         "('payroll deductions', 'what came off pay', 'deduction breakdown'). "
@@ -1013,7 +1094,8 @@ register_tool(ToolSpec(
         "payroll_exceptions, payroll_forecast, payroll_comparison and "
         "payroll_disbursement are snapshots and payroll_periods is a fixed "
         "trailing trend: period/group_by/compare do not apply to any of "
-        "the eight -- payroll_comparison already IS a fixed comparison by "
+        "the eight (except 'period' on payroll_periods, as above) -- "
+        "payroll_comparison already IS a fixed comparison by "
         "construction, so its own 'compare' has no separate argument -- "
         "and all seven payroll datasets ask the caller to pick a company "
         "first if they hold more than one. compare='previous_period' "
@@ -1044,6 +1126,7 @@ register_tool(ToolSpec(
                     'Defaults to this_month.'
                 ),
             },
+            'company': _company.COMPANY_ARGUMENT,
             'group_by': {
                 'type': 'string',
                 'enum': sorted({choice for choices in _GROUP_BY_CHOICES.values()

@@ -66,6 +66,16 @@ logger = logging.getLogger('nexora_ai.agent')
 RESERVED_ARGUMENTS = frozenset({'location_ids', 'company_ids', 'employee_id', 'user_id'})
 
 
+def _backend_reason(exc):
+    """The far side's own explanation of a 4xx, or ``''`` when it gave none."""
+    message = str(getattr(exc, 'message', '') or '').strip().split('\n')[0].strip()
+    if not message or message.lower().startswith('request failed with status'):
+        return ''
+    if len(message) > 300:
+        message = message[:300].rstrip() + '…'
+    return message if message.endswith(('.', '!', '?', '…')) else message + '.'
+
+
 def execute(call, capabilities, context, budget):
     """Run one tool call and return its :class:`ToolResult`.
 
@@ -153,6 +163,18 @@ def execute(call, capabilities, context, budget):
                 text=(f"{spec.service.upper()} refused this for the user's account. "
                       f"Tell them they do not have access to this, and suggest they "
                       f"ask their Nexora administrator."),
+                service=spec.service, mutating=spec.mutating,
+            )
+        # Any other 4xx is the far side rejecting the request and, usually,
+        # saying why -- a missing filter, a record that is not there, a rule of
+        # the module. That reason is the answer; without it the model can only
+        # say "it did not work", and the user cannot fix what they asked.
+        reason = _backend_reason(exc)
+        if reason:
+            return invalid(
+                f"{spec.service.upper()} did not accept this request: {reason} "
+                f"Nothing was changed. Correct the request if the reason shows "
+                f"how; otherwise tell the user this reason in plain words.",
                 service=spec.service, mutating=spec.mutating,
             )
         return unavailable(

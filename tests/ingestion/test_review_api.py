@@ -112,6 +112,14 @@ EXISTING_BOQ = {'id': 'boq-uuid-1', 'code': 'BOQH-2609-0001',
                 'project_work_id': 'PW-1'}
 
 
+BREAKDOWNS = {'work_breakdown': {'count': 2, 'next': None, 'results': [
+    {'id': 11, 'code': 'WB-011', 'name': 'Piling', 'work_type_id': 1,
+     'work_type__work_type': 'Civil'},
+    {'id': 12, 'code': 'WB-012', 'name': 'Brick work', 'work_type_id': 1,
+     'work_type__work_type': 'Civil'},
+]}}
+
+
 class CommitTests(ReviewAPITestCase):
     """Committing, and the BOQ the rows land in.
 
@@ -124,6 +132,9 @@ class CommitTests(ReviewAPITestCase):
     def _commit(self, headers=(EXISTING_BOQ,), created=None, **body):
         body.setdefault('project_code', 'CE2E-369-11')
         body.setdefault('project_work_id', 'PW-1')
+        # The review screen's "apply to all". Every line needs a work
+        # breakdown; see WorkBreakdownIsMandatoryTests.
+        body.setdefault('work_breakdown_code', 'WB-011')
         with mock.patch('boq_ingest.views.erp.get') as get, \
                 mock.patch('boq_ingest.views.erp.post') as post:
             get.return_value = {'boq_headers': list(headers)}
@@ -337,7 +348,8 @@ class TargetsTests(ReviewAPITestCase):
             if error is not None:
                 get.side_effect = error
             elif isinstance(payloads, list):
-                get.side_effect = payloads
+                # Works, the BOQs on them, then the project's work breakdowns.
+                get.side_effect = [*payloads, BREAKDOWNS][:max(3, len(payloads))]
             else:
                 get.return_value = payloads
             response = self.client.get(
@@ -457,3 +469,70 @@ class TargetsTests(ReviewAPITestCase):
                 self.url('extraction-targets', theirs.pk), **self.auth)
         self.assertEqual(response.status_code, 404)
         get.assert_not_called()
+
+
+class WorkBreakdownIsMandatoryTests(ReviewAPITestCase):
+    """No line reaches ERP without a work type and work breakdown.
+
+    ERP's own check is deliberately off -- the field is optional there so old
+    data can be migrated -- and the BOQ screen makes it mandatory instead. An
+    import from a document used to send every row with none.
+    """
+
+    _commit = CommitTests._commit
+
+    def test_rows_with_no_breakdown_are_refused_and_counted(self):
+        response, post = self._commit(work_breakdown_code='')
+        self.assertEqual(response.status_code, 400)
+        body = response.json()
+        # One row: the flagged one is left out of an import by default.
+        self.assertEqual(body['missing_work_breakdown'], 1)
+        self.assertIn('work breakdown', body['error'])
+        post.assert_not_called()
+
+    def test_the_apply_to_all_choice_goes_on_every_row(self):
+        response, post = self._commit(work_breakdown_code='WB-012')
+        self.assertEqual(response.status_code, 202)
+        sent = post.call_args.kwargs['data']['rows']
+        self.assertEqual({row['work_breakdown_code'] for row in sent}, {'WB-012'})
+
+    def test_a_rows_own_choice_beats_the_apply_to_all(self):
+        first, second = dict(CLEAN_ROW), dict(CLEAN_ROW)
+        first['work_breakdown_code'] = 'WB-011'
+        second['reference_to_client_BOQ'] = '9.99'
+        response, post = self._commit(rows=[first, second],
+                                      work_breakdown_code='WB-012')
+        self.assertEqual(response.status_code, 202)
+        sent = post.call_args.kwargs['data']['rows']
+        self.assertEqual([row['work_breakdown_code'] for row in sent],
+                         ['WB-011', 'WB-012'])
+
+    def test_one_row_left_blank_blocks_the_whole_import(self):
+        first, second = dict(CLEAN_ROW), dict(CLEAN_ROW)
+        first['work_breakdown_code'] = 'WB-011'
+        second['reference_to_client_BOQ'] = '9.99'
+        response, post = self._commit(rows=[first, second], work_breakdown_code='')
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()['missing_work_breakdown'], 1)
+        post.assert_not_called()
+
+
+class WorkBreakdownListTests(ReviewAPITestCase):
+
+    _get = TargetsTests._get
+
+    def test_a_projects_work_breakdowns_come_with_its_works(self):
+        response, get = self._get(project='CE2E-369-11', payloads=[
+            {'project_works': [{'project_work_id': 'PW-1',
+                                'project_work_name': 'Piling'}]},
+            {'boq_headers': []},
+        ])
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['data']['work_breakdowns'], [
+            {'code': 'WB-011', 'name': 'Piling', 'work_type': 'Civil'},
+            {'code': 'WB-012', 'name': 'Brick work', 'work_type': 'Civil'},
+        ])
+        params = get.call_args_list[2].kwargs['params']
+        self.assertEqual(params['work_breakdown'], 'true')
+        self.assertEqual(params['project_code'], 'CE2E-369-11')
+        self.assertEqual(params['company_id'], 'erp-uuid-1')

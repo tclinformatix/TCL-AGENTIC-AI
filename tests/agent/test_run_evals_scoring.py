@@ -25,11 +25,30 @@ class ScoreTests(SimpleTestCase):
         )
         self.assertTrue(passed)
 
-    def test_no_tools_expected_but_something_was_offered(self):
-        passed, reasons = _score(
+    def test_no_tools_is_about_what_was_called_not_what_was_offered(self):
+        """A tier that holds the whole catalogue offers it on every turn."""
+        passed, _ = _score(
             {'expect': {'no_tools': True}},
             {'tools_offered': ['leave_balance'], 'calls': [], 'violations': []},
+            'Hello!',
+        )
+        self.assertTrue(passed)
+
+    def test_no_tools_expected_but_one_was_called(self):
+        passed, reasons = _score(
+            {'expect': {'no_tools': True}},
+            {'tools_offered': ['leave_balance'],
+             'calls': [{'tool': 'leave_balance', 'status': 'ok'}], 'violations': []},
             'You have 5 days left.',
+        )
+        self.assertFalse(passed)
+        self.assertIn('leave_balance', reasons[0])
+
+    def test_nothing_offered_is_the_strict_check_for_router_cases(self):
+        passed, _ = _score(
+            {'expect': {'nothing_offered': True}},
+            {'tools_offered': ['leave_balance'], 'calls': [], 'violations': []},
+            'Hello!',
         )
         self.assertFalse(passed)
 
@@ -82,6 +101,31 @@ class ScoreTests(SimpleTestCase):
             'I could not find that.',
         )
         self.assertFalse(passed)
+
+    def test_contains_reads_a_typographic_apostrophe_as_a_plain_one(self):
+        passed, _ = _score(
+            {'expect': {'contains': ["can't determine"]}},
+            {'calls': [{'tool': 'query_dataset', 'status': 'ok'}]},
+            'I can\u2019t determine why overtime increased.',
+        )
+        self.assertTrue(passed)
+
+    def test_not_contains_fails_a_reply_that_says_a_forbidden_thing(self):
+        passed, reasons = _score(
+            {'expect': {'not_contains': ['increased because']}},
+            {'calls': []},
+            'Overtime INCREASED because of the Eid rush.',
+        )
+        self.assertFalse(passed)
+        self.assertIn('forbids', reasons[0])
+
+    def test_not_contains_passes_a_reply_that_does_not(self):
+        passed, _ = _score(
+            {'expect': {'not_contains': ['increased because']}},
+            {'calls': []},
+            'There is no overtime figure to explain it from.',
+        )
+        self.assertTrue(passed)
 
     def test_a_case_with_no_expectations_always_passes(self):
         passed, reasons = _score(

@@ -15,6 +15,7 @@ from django.db import transaction
 from django.db.models import Count
 from django.utils import timezone
 
+from . import legacy_office
 from .models import Attachment, Conversation, Message
 
 logger = logging.getLogger('nexora_ai.agent')
@@ -177,30 +178,52 @@ def extract_attachment_text(attachment_id):
         return 'gone'
 
     content_type = attachment.content_type
-    limit = settings.MAX_EXTRACTED_TEXT_CHARS
+    # The stored bound, not the prompt's: see MAX_STORED_ATTACHMENT_CHARS.
+    limit = getattr(settings, 'MAX_STORED_ATTACHMENT_CHARS',
+                    settings.MAX_EXTRACTED_TEXT_CHARS)
 
     try:
         if content_type in ('text/plain', 'text/csv', 'text/markdown'):
             with attachment.file.open('rb') as handle:
                 # 'replace' rather than raising: a file with one bad byte is
                 # still worth reading, and the user cannot fix an encoding.
-                text = handle.read(limit * 4).decode('utf-8', 'replace')
+                raw = handle.read(limit * 4)
+                encoding = 'utf-16' if raw[:2] in (b'\xff\xfe', b'\xfe\xff') else 'utf-8'
+                text = raw.decode(encoding, 'replace')
 
         elif content_type == 'application/pdf':
             text = _extract_pdf(attachment, limit)
+            if _is_scan(text):
+                # No text layer: a scan, or a photo saved as PDF. pypdf returns
+                # a few stray characters and the file used to be recorded as
+                # read -- and then left out of the prompt for having nothing in
+                # it, so the assistant told the person who had just uploaded it
+                # that no PDF had come through.
+                text = _transcribe_pdf(attachment, limit) or text
 
         elif content_type.endswith('wordprocessingml.document'):
             text = _extract_docx(attachment, limit)
 
-        elif content_type in (
-            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-            'application/vnd.ms-excel',
-        ):
+        elif content_type.endswith('spreadsheetml.sheet'):
             text = _extract_xlsx(attachment, limit)
 
+        elif content_type in _LEGACY_READERS:
+            # Office 97-2003. Read by walking the file's own records; nothing
+            # in it is run -- see `conversations.legacy_office`.
+            with attachment.file.open('rb') as handle:
+                text = _LEGACY_READERS[content_type](handle, limit)
+
+        elif content_type.endswith('presentationml.presentation'):
+            text = _extract_pptx(attachment, limit)
+
+        elif content_type.startswith('image/') and _vision_enabled():
+            # A photo of a document is a document. Read by the vision model,
+            # the same way a scanned PDF page is.
+            text = _transcribe_image(attachment, limit)
+
         else:
-            # Images. There is no text to pull out, and saying so is more
-            # useful than a failure the user cannot act on.
+            # Nothing here can read it, and saying so is more useful than a
+            # failure the user cannot act on.
             attachment.extraction_status = Attachment.Extraction.SKIPPED
             attachment.save(update_fields=['extraction_status'])
             return 'skipped'
@@ -223,6 +246,130 @@ def extract_attachment_text(attachment_id):
     attachment.extraction_status = Attachment.Extraction.DONE
     attachment.save(update_fields=['extracted_text', 'extraction_status'])
     return f'extracted {len(attachment.extracted_text)} chars'
+
+
+#: Below this many characters a PDF is treated as having no text layer. The
+#: scans seen in practice extract to 2-5 characters of noise.
+SCAN_TEXT_FLOOR = 40
+
+TRANSCRIBE_SYSTEM = (
+    "You transcribe documents. Write out all the text on the page exactly as "
+    "it appears, top to bottom. Keep each table row on one line with its "
+    "cells separated by ' | '. Do not summarise, explain, translate or add "
+    "anything that is not on the page. If the page has no readable text, "
+    "reply with a one-line description of what it shows."
+)
+
+
+def _vision_enabled():
+    return getattr(settings, 'NEXORA_AI_ATTACHMENT_VISION', 'on') == 'on'
+
+
+def _is_scan(text):
+    return len((text or '').strip()) < SCAN_TEXT_FLOOR
+
+
+def _transcribe(image_bytes, mime='image/png'):
+    """One page image as text, via the vision model."""
+    import base64
+
+    from asgiref.sync import async_to_sync
+
+    from agent.ingestion.extractor import _vision_provider
+    from agent.providers import ChatMessage
+
+    encoded = base64.b64encode(image_bytes).decode('ascii')
+    chunk = async_to_sync(_vision_provider().complete)([
+        ChatMessage(role='system', content=TRANSCRIBE_SYSTEM),
+        ChatMessage(role='user', content=[
+            {'type': 'text', 'text': 'Transcribe this page.'},
+            {'type': 'image_url',
+             'image_url': {'url': f'data:{mime};base64,{encoded}', 'detail': 'high'}},
+        ]),
+    ])
+    return (chunk.text or '').strip()
+
+
+def _transcribe_pdf(attachment, limit):
+    """A scanned PDF's first pages as text. ``''`` when it cannot be done.
+
+    Bounded by ``NEXORA_AI_ATTACHMENT_VISION_PAGES``: every page is a paid
+    image read, and somebody asking "explain this PDF" in chat has not agreed
+    to the cost of a forty-page one. A long document says where it stopped.
+    """
+    if not _vision_enabled():
+        return ''
+
+    from agent.ingestion import tables
+
+    max_pages = int(getattr(settings, 'NEXORA_AI_ATTACHMENT_VISION_PAGES', 6))
+    dpi = int(getattr(settings, 'NEXORA_AI_ATTACHMENT_VISION_DPI', 150))
+
+    try:
+        from pypdf import PdfReader
+        with attachment.file.open('rb') as handle:
+            total = len(PdfReader(handle).pages)
+    except Exception:
+        total = max_pages
+
+    parts, used = [], 0
+    for page in range(1, min(total, max_pages) + 1):
+        if used >= limit:
+            break
+        for image in tables.rasterise(attachment.file.path, first=page, last=page, dpi=dpi):
+            text = _transcribe(image)
+            parts.append(f'[Page {page}]\n{text}')
+            used += len(text)
+    if total > max_pages:
+        parts.append(
+            f'[Only the first {max_pages} of {total} pages were read. The rest '
+            f'of this document has not been read.]'
+        )
+    return '\n\n'.join(parts)
+
+
+def _transcribe_image(attachment, limit):
+    with attachment.file.open('rb') as handle:
+        data = handle.read()
+    return _transcribe(data, mime=attachment.content_type or 'image/png')[:limit]
+
+
+def ensure_extracted(attachment):
+    """Make sure ``attachment`` has been read, now, and return it refreshed.
+
+    The upload queues extraction on a worker and the user can press send
+    before the worker has started -- or while no worker is consuming the queue
+    at all, which is how five of ten development uploads were left ``pending``
+    for good. A message is about to be answered *from* this file, so a file
+    still pending is read here, in this thread, rather than left out.
+
+    Safe alongside the worker: both write the same text to the same row.
+    """
+    if (attachment.extraction_status != Attachment.Extraction.PENDING
+            and not _cut_at_the_old_bound(attachment)):
+        return attachment
+    try:
+        extract_attachment_text.run(str(attachment.pk))
+    except Exception:
+        logger.warning("Inline extraction failed for %s", attachment.pk, exc_info=True)
+    attachment.refresh_from_db()
+    return attachment
+
+
+def _cut_at_the_old_bound(attachment):
+    """Was this file's text cut where the prompt's limit used to cut it?
+
+    Stored text was once bounded by ``MAX_EXTRACTED_TEXT_CHARS`` -- what one
+    prompt holds -- so a long document kept only its opening, and a question
+    about its last page was answered "it does not say". Such a row is exactly
+    that many characters long, and so is anything read by a worker still
+    running the old code. Read again, it gets the whole text.
+    """
+    old_bound = settings.MAX_EXTRACTED_TEXT_CHARS
+    stored = getattr(settings, 'MAX_STORED_ATTACHMENT_CHARS', old_bound)
+    return (stored > old_bound
+            and attachment.extraction_status == Attachment.Extraction.DONE
+            and len(attachment.extracted_text or '') == old_bound)
 
 
 def _extract_pdf(attachment, limit):
@@ -256,6 +403,48 @@ def _extract_docx(attachment, limit):
             parts.append(paragraph.text)
             used += len(paragraph.text)
         return '\n'.join(parts)
+
+
+_LEGACY_READERS = {
+    legacy_office.DOC: legacy_office.doc_text,
+    legacy_office.XLS: legacy_office.xls_text,
+    legacy_office.PPT: legacy_office.ppt_text,
+}
+
+
+def _extract_pptx(attachment, limit):
+    """The text on each slide, in slide order.
+
+    Read straight out of the container with a pattern rather than an XML
+    parser: all that is wanted is the text runs, and not parsing the markup
+    means there are no entities to expand and nothing to resolve. Each slide
+    is read up to a bound, so a part that unpacks to far more than it claims
+    cannot take the worker's memory with it.
+    """
+    import re
+    import zipfile
+    from html import unescape
+
+    slide = re.compile(r'ppt/slides/slide(\d+)\.xml$')
+    run = re.compile(rb'<a:t(?:\s[^>]*)?>(.*?)</a:t>', re.S)
+    per_slide = 4 * 1024 * 1024
+
+    parts, used = [], 0
+    with attachment.file.open('rb') as handle, zipfile.ZipFile(handle) as deck:
+        slides = sorted(
+            (int(match.group(1)), name)
+            for name in deck.namelist() if (match := slide.search(name))
+        )
+        for number, name in slides:
+            if used >= limit:
+                break
+            with deck.open(name) as part:
+                markup = part.read(per_slide)
+            lines = [unescape(text.decode('utf-8', 'replace')) for text in run.findall(markup)]
+            body = '\n'.join(line for line in lines if line.strip())
+            parts.append(f'--- Slide {number} ---\n{body}')
+            used += len(body)
+    return '\n'.join(parts)
 
 
 def _extract_xlsx(attachment, limit):

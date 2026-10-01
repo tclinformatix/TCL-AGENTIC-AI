@@ -77,16 +77,65 @@ class ContextTests(TestCase):
         with override_settings(MAX_EXTRACTED_TEXT_CHARS=100):
             text = attachment_context([attachment])
         self.assertIn('report.pdf', text)
-        self.assertIn('truncated', text)
-        self.assertLess(len(text), 1000)
+        # Not just "truncated": where the rest is, so page 40 is one call away.
+        self.assertIn('first 100 of 50000 characters', text)
+        self.assertIn('read_attachment with start=100', text)
+        self.assertLess(len(text), 1500)
 
-    def test_attachments_with_no_extracted_text_are_skipped(self):
-        conversation = make_conversation()
+    def _file(self, name='report.pdf', text='', status='done', earlier=False):
         attachment = Attachment(
-            conversation=conversation, uploaded_by_id=OWNER_ID, original_name='photo.png',
-            content_type='image/png', size_bytes=1, extracted_text='',
+            conversation=make_conversation(), uploaded_by_id=OWNER_ID,
+            original_name=name, content_type='application/pdf', size_bytes=1,
+            extracted_text=text, extraction_status=status,
         )
-        self.assertEqual(attachment_context([attachment]), '')
+        attachment.earlier = earlier
+        return attachment
+
+    def test_a_file_with_no_text_is_still_named(self):
+        """Leaving it out is what made the assistant say "the PDF has not come
+        through in this chat" to somebody who had just attached it."""
+        text = attachment_context([self._file('Casual_Leave.pdf')])
+        self.assertIn('Casual_Leave.pdf', text)
+        self.assertIn('Received', text)
+        self.assertIn('do not say it did not come through', text)
+
+    def test_a_file_still_being_read_says_so(self):
+        text = attachment_context([self._file('scan.pdf', status='pending')])
+        self.assertIn('still being read', text)
+
+    def test_a_file_from_an_earlier_message_is_in_the_prompt(self):
+        text = attachment_context([
+            self._file('policy.pdf', text='Clause 4: ten days.', earlier=True),
+        ])
+        self.assertIn('EARLIER in this conversation', text)
+        self.assertIn('Clause 4: ten days.', text)
+        self.assertIn('never ask the user to attach a file that is listed here', text)
+
+    def test_this_messages_files_come_before_earlier_ones(self):
+        text = attachment_context([
+            self._file('new.pdf', text='NEW TEXT'),
+            self._file('old.pdf', text='OLD TEXT', earlier=True),
+        ])
+        self.assertLess(text.index('NEW TEXT'), text.index('OLD TEXT'))
+
+    @override_settings(NEXORA_AI_CARRIED_ATTACHMENT_CHARS=10)
+    def test_an_earlier_file_past_the_budget_is_named_not_dropped(self):
+        text = attachment_context([
+            self._file('a.pdf', text='x' * 10, earlier=True),
+            self._file('b.pdf', text='y' * 50, earlier=True),
+        ])
+        self.assertIn('b.pdf', text)
+        self.assertIn('read_attachment', text)
+        self.assertNotIn('y' * 50, text)
+
+    def test_a_file_is_a_document_to_talk_about_not_a_boq_to_import(self):
+        """People attach contracts, policies and reports to ask about them."""
+        text = attachment_context([self._file('lease.pdf', text='Rent: 40,000.')])
+        self.assertIn('any kind of document', text)
+        self.assertIn('Do not assume it is a BOQ', text)
+
+    def test_no_files_is_no_block(self):
+        self.assertEqual(attachment_context([]), '')
 
 
 class CompactionTriggerTests(TestCase):

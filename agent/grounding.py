@@ -81,7 +81,11 @@ _NEGATED = re.compile(
     r"\b(?:cannot|can't|cant|could not|couldn't|will not|won't|do not|don't|"
     r"does not|doesn't|did not|didn't|have not|haven't|has not|hasn't|"
     r"unable to|not able to|no ability|not permitted|not allowed|"
-    r"am not|isn't|is not|instead of|rather than|without)\b",
+    r"am not|isn't|is not|instead of|rather than|without|"
+    # "Nothing has been submitted yet", "No request has been created",
+    # "It has not yet been saved" -- the honest sentence about a card.
+    r"nothing|not yet|no \w+(?: \w+)? (?:has|have|was|were) been|"
+    r"(?:has|have) been \w+ yet|until you confirm)\b",
     re.IGNORECASE,
 )
 
@@ -402,6 +406,8 @@ class ClaimGate:
         #: Text the model produced before the fabrication, kept so the stored
         #: message can show what was suppressed and why.
         self.emitted = ''
+        #: The streamed start of the sentence in hand -- see :meth:`feed`.
+        self.head = ''
 
     def feed(self, text):
         """Consume a chunk and yield whatever is now safe to show."""
@@ -425,6 +431,7 @@ class ClaimGate:
             sentence, self.buffer = self.buffer[:match.end()], self.buffer[match.end():]
             for piece in self._release(sentence):
                 yield piece
+            self.head = ''
             if self.closed:
                 return
 
@@ -436,6 +443,13 @@ class ClaimGate:
         if cut:
             piece, self.buffer = self.buffer[:cut], self.buffer[cut:]
             self.emitted += piece
+            # Kept, so the rest of this sentence is judged as a sentence. The
+            # words that make a statement a denial -- "Nothing", "No request"
+            # -- come BEFORE the verb a claim starts at, and so were already
+            # out of the buffer when the remainder was judged: "Nothing has
+            # been approved yet" was read as "has been approved yet" and
+            # retracted as a false claim, on the very turn it was the truth.
+            self.head += piece
             yield piece
 
     def finish(self):
@@ -459,13 +473,22 @@ class ClaimGate:
         # anywhere in the full sentence lies entirely within this remainder --
         # as do the negation and question guards, which is the part that would
         # break first if a pattern were ever given a non-anchor first word.
+        # The part of this sentence already shown is context for the guards
+        # only (a denial, a question). It cannot itself contain a claim: every
+        # pattern starts at an anchor, and it ends before the first one.
         claim = inspect(sentence, self.ledger)
+        if claim is not None and _NEGATED.search(self._sentence_start() + sentence):
+            claim = None
         if claim is None:
             self.emitted += sentence
             yield sentence
             return
 
         self._fail(claim, sentence)
+
+    def _sentence_start(self):
+        """What has been streamed of the sentence now being judged."""
+        return _BOUNDARY.split(self.head)[-1] if self.head else ''
 
     @staticmethod
     def _is_a_fabricated_call(text):
@@ -503,10 +526,14 @@ class ClaimGate:
             # the feature does not exist when it does is its own kind of
             # falsehood, and it would send them to a screen they did not need.
             if self.ledger.proposed:
-                body = (
-                    "Let me correct that before you rely on it: this has not "
-                    "happened yet. I have put the details above for you to check "
-                    "— nothing is submitted until you confirm it there."
+                # A card is on screen and it says everything that matters, so
+                # this is one calm line and nothing else. It used to open with
+                # "Let me correct that before you rely on it" and end with a
+                # list of everything the assistant can do -- beside a card
+                # whose only message was "tick the ones you want".
+                return opener + (
+                    "Nothing has been done yet — please check the details on "
+                    "the card and confirm there."
                 )
             else:
                 body = (

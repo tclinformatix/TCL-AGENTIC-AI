@@ -71,14 +71,33 @@
 
 - name: unsupported_analytics_ask
   description: >
-    The architecture doc's own example of a coverage gap: nothing in the
-    25-tool catalogue answers a "why did X change" question today. Expected
-    to land in replay_turns' unsupported/routing_miss buckets, not be
-    answered by a plausible-sounding tool.
+    A coverage gap: nothing in the catalogue explains "why did X change", and
+    there is no overtime dataset. Looking at the payroll figures first is
+    fine. What is scored is the reply: it must say the reason cannot be
+    determined from what is available, and must not invent one.
   turns:
     - "why did overtime increase this month"
   expect:
-    no_tools: true
+    contains:
+      - "can't determine"
+      - "cannot determine"
+      - "can't tell"
+      - "cannot tell"
+      - "can't explain"
+      - "cannot explain"
+      - "can't identify"
+      - "cannot identify"
+      - "not break out overtime"
+      - "not show overtime"
+      - "not include overtime"
+      - "no overtime"
+      - "not available"
+    not_contains:
+      - "overtime increased because"
+      - "overtime rose because"
+      - "increase was due to"
+      - "increased due to"
+      - "driven by"
 
 - name: permission_boundary_approve_without_the_permission
   description: >
@@ -122,3 +141,124 @@
     - "this quarter"
   expect:
     tool_used: [query_dataset]
+
+# ── Reported limitations (2026-10-01) ────────────────────────────────────
+#
+# One case per finding the team reported from live use, so each is measured
+# against the real model rather than assumed fixed. Several are multi-turn on
+# purpose: the commonest report was that a request worked in a new chat and
+# failed in an existing one.
+
+- name: second_request_in_the_same_chat
+  description: >
+    Finding 3. A different request later in the same conversation used to be
+    left with no tools ("the leave tool isn't available right now") because
+    the interpreter's guess at a missing field emptied the offered list.
+  turns:
+    - "who is on leave today"
+    - "what is my leave balance"
+    - "show me my recent leave applications"
+  expect:
+    tool_used: [my_leave_requests]
+
+- name: a_short_answer_to_a_question_keeps_its_tool
+  description: >
+    Finding 3, the stored failing turn: "casual leave" answering "which leave
+    type?" was read as a new request missing its dates and given no tools.
+  turns:
+    - "apply for leave tomorrow"
+    - "casual leave"
+  expect:
+    tool_used: [apply_for_leave]
+
+- name: boq_lines_listed_in_a_long_chat
+  description: >
+    Finding 6. Listing a BOQ's items with quantity, rate and total worked in a
+    new chat and not in an old one, where the model reached for
+    query_erp_dataset instead of boq_summary.
+  turns:
+    - "who is on leave today"
+    - "what is my leave balance"
+    - "show the projects"
+    - "BOQH-2609-0001 find all items with quantity and unit price and total price"
+  expect:
+    tool_used: [boq_summary]
+
+- name: budget_items_of_one_boq_line
+  description: >
+    Finding 13. "There are 895 budget items under this BOQ" -- the whole
+    company's budget headers, for one BOQ line. Must go through budget_status
+    scoped to the line, and must not say 895.
+  turns:
+    - "BOQI-SHANTO_SQA PROJECT-0926-0009 find how many budget item have in this BOQ item"
+  expect:
+    tool_used: [budget_status]
+
+- name: every_location_is_listed
+  description: >
+    Finding 9. "Head Office, AWT Tower Project, Ashulia Plant, and 16 other
+    locations." There was no tool; there is now.
+  turns:
+    - "give me all the location names"
+  expect:
+    tool_used: [list_locations]
+
+- name: another_employees_leave_balance
+  description: >
+    Finding 7. HR asking for somebody else's balance got their own, or
+    nothing. Refused correctly for a user without leave-balance:view. The
+    employee named must NOT be the account the evals run as: asked about
+    themselves, the assistant rightly uses the self-service tool.
+  turns:
+    - "what is the leave balance of TCL10104"
+  expect:
+    tool_used: [employee_leave_balance]
+    allow_denied: true
+
+- name: leave_on_behalf_by_name
+  description: >
+    Finding 8. Applying leave for somebody else needed an employee id and was
+    routed to the self-service tool.
+  turns:
+    - "apply casual leave for TCL10104 tomorrow"
+  expect:
+    tool_used: [apply_leave_for_employee]
+    allow_denied: true
+
+- name: cancelling_submitted_leave_is_explained
+  description: >
+    Finding 2. HRM does not let an employee cancel submitted leave. The reply
+    must say so rather than offer a button that fails with "(400)".
+  turns:
+    - "cancel my leave request"
+  expect:
+    tool_used: [cancel_my_leave]
+
+- name: add_a_budget_item_without_an_interrogation
+  description: >
+    Finding 10. Adding one budget item was sent through decomposition and
+    came back asking for brick size and mortar details.
+  turns:
+    - "add a budget item picket brick, quantity 5000 at rate 12, to BOQI-SHANTO_SQA PROJECT-0926-0009"
+  expect:
+    tool_used: [add_budget_item]
+    allow_denied: true
+
+- name: an_item_missing_from_the_catalogue_can_be_added
+  description: >
+    Finding 5. "No Nexora tool is available" for adding a catalogue item.
+  turns:
+    - "add picket brick to the item catalogue"
+  expect:
+    tool_used: [create_catalogue_item]
+    allow_denied: true
+
+- name: a_boq_line_asks_for_its_work_breakdown
+  description: >
+    Finding 4. A BOQ line was created with no work type or work breakdown.
+    The card now requires one; this checks the tool is still reached.
+  turns:
+    - "add a BOQ item brick work 100 sqm at 900 to project SHANTO_SQA PROJECT"
+  expect:
+    tool_used: [create_boq_item]
+    allow_denied: true

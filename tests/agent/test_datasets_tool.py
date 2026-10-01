@@ -206,7 +206,7 @@ class MyPayslipsDatasetTests(SimpleTestCase):
         result, _ = self._run({'dataset': 'my_payslips'})
         self.assertEqual(result.status, Status.OK)
         self.assertIn('July 2026', result.text)
-        self.assertIn('45000.0', result.text)
+        self.assertIn('45,000.00', result.text)
         self.assertIn('paid', result.text)
 
     def test_an_empty_list_is_reported_as_empty_not_a_crash(self):
@@ -272,7 +272,7 @@ class MyPayForecastDatasetTests(SimpleTestCase):
         result, _ = self._run({'dataset': 'my_pay_forecast'})
         self.assertEqual(result.status, Status.OK)
         self.assertIn('August 2026', result.text)
-        self.assertIn('47833.33', result.text)
+        self.assertIn('47,833.33', result.text)
         self.assertIn('tax', result.text)
 
     def test_no_salary_structure_states_the_real_reason_not_a_generic_empty(self):
@@ -784,7 +784,7 @@ class PayrollSummaryDatasetTests(SimpleTestCase):
     def test_payroll_summary_is_reported(self):
         result, _ = self._run({'dataset': 'payroll_summary'})
         self.assertEqual(result.status, Status.OK)
-        self.assertIn('235000.00', result.text)
+        self.assertIn('235,000.00', result.text)
         self.assertIn('5 employees', result.text)
         self.assertIn('4 paid', result.text)
         self.assertIn('1 unpaid', result.text)
@@ -857,8 +857,64 @@ class PayrollPeriodsDatasetTests(SimpleTestCase):
         lines = [line for line in result.text.splitlines() if line.startswith('-')]
         self.assertTrue(lines[0].startswith('- May 2026'))
         self.assertTrue(lines[1].startswith('- June 2026'))
-        self.assertIn('235000.00', result.text)
+        self.assertIn('235,000.00', result.text)
         self.assertIn('80% disbursed', result.text)
+
+    def _dated(self):
+        rows = [
+            {'name': 'June 2026', 'start_date': '2026-06-01', 'end_date': '2026-06-30',
+             'employees': 5, 'net': '1226000.00', 'disbursement_rate': 100.0},
+            {'name': 'July 2026', 'start_date': '2026-07-01', 'end_date': '2026-07-31',
+             'employees': 5, 'net': '235000.00', 'disbursement_rate': 80.0},
+            {'name': 'August 2026', 'start_date': '2026-08-01', 'end_date': '2026-08-31',
+             'employees': 6, 'net': '240000.00', 'disbursement_rate': 50.0},
+        ]
+        return {'data': {**PAYROLL_PERIODS_ENVELOPE['data'], 'periods': rows}}
+
+    def _on(self, today, arguments):
+        class Today(datasets.date):
+            @classmethod
+            def today(cls):
+                return today
+        with mock.patch.object(datasets, 'date', Today):
+            return self._run(arguments, payload=self._dated())[0]
+
+    def test_money_is_printed_with_thousands_separators(self):
+        result, _ = self._run({'dataset': 'payroll_periods'}, payload=self._dated())
+        self.assertIn('1,226,000.00 net', result.text)
+        self.assertNotIn('1226000.00', result.text)
+
+    def test_no_period_named_lists_every_period(self):
+        result = self._on(datasets.date(2026, 8, 15), {'dataset': 'payroll_periods'})
+        self.assertEqual(result.text.count('\n- '), 3)
+
+    def test_a_named_quarter_lists_only_its_pay_periods(self):
+        result = self._on(datasets.date(2026, 8, 15),
+                          {'dataset': 'payroll_periods', 'period': 'this_quarter'})
+        self.assertIn('Q3 2026', result.text)
+        self.assertIn('2 pay period(s)', result.text)
+        self.assertNotIn('June 2026', result.text)
+        self.assertEqual(len(result.data['periods']), 2)
+
+    def test_a_quarter_with_no_pay_period_says_so_and_names_the_latest(self):
+        result = self._on(datasets.date(2026, 10, 1),
+                          {'dataset': 'payroll_periods', 'period': 'this_quarter'})
+        self.assertEqual(result.status, Status.OK)
+        self.assertIn('No pay period', result.text)
+        self.assertIn('August 2026', result.text)
+        self.assertNotIn('\n- ', result.text)
+
+    def test_a_span_older_than_the_twelve_kept_says_it_is_cut_short(self):
+        result = self._on(datasets.date(2026, 8, 15),
+                          {'dataset': 'payroll_periods', 'period': 'this_year'})
+        self.assertIn('Only the last 12 pay periods', result.text)
+
+    def test_narrowing_does_not_change_the_stored_payload(self):
+        payload = self._dated()
+        with mock.patch.object(datasets, 'get', return_value=payload):
+            datasets.query_dataset(
+                {'dataset': 'payroll_periods', 'period': 'last_month'}, a_context())
+        self.assertEqual(len(payload['data']['periods']), 3)
 
     def test_needs_company_is_reported_as_empty_not_a_total(self):
         result, mocked = self._run(
@@ -936,8 +992,8 @@ class PayrollDeductionsDatasetTests(SimpleTestCase):
         self.assertTrue(lines[0].startswith('- Attendance'))
         self.assertTrue(lines[1].startswith('- Regular'))
         self.assertTrue(lines[2].startswith('- Tax'))
-        self.assertIn('15000.00', result.text)
-        self.assertIn('250000.00', result.text)
+        self.assertIn('15,000.00', result.text)
+        self.assertIn('250,000.00', result.text)
 
     def test_needs_company_is_reported_as_empty_not_a_total(self):
         result, mocked = self._run(
@@ -1095,10 +1151,10 @@ class PayrollForecastDatasetTests(SimpleTestCase):
     def test_payroll_forecast_is_reported_with_its_disclosure(self):
         result, _ = self._run({'dataset': 'payroll_forecast'})
         self.assertEqual(result.status, Status.OK)
-        self.assertIn('270000.00', result.text)
-        self.assertIn('20000.00', result.text)
+        self.assertIn('270,000.00', result.text)
+        self.assertIn('20,000.00', result.text)
         self.assertIn('8.0%', result.text)
-        self.assertIn('4000.00', result.text)
+        self.assertIn('4,000.00', result.text)
         self.assertIn('Not modelled:', result.text)
         self.assertIn('Attendance-driven deductions', result.text)
 
@@ -1189,7 +1245,7 @@ class PayrollComparisonDatasetTests(SimpleTestCase):
         self.assertEqual(result.status, Status.OK)
         self.assertIn('June 2026', result.text)
         self.assertIn('May 2026', result.text)
-        self.assertIn('35000.00', result.text)
+        self.assertIn('35,000.00', result.text)
         self.assertIn('Pay changed', result.text)
 
     def test_a_residual_is_named_when_present(self):
@@ -1286,7 +1342,7 @@ class PayrollDisbursementDatasetTests(SimpleTestCase):
         result, _ = self._run({'dataset': 'payroll_disbursement'})
         self.assertEqual(result.status, Status.OK)
         self.assertIn('80%', result.text)
-        self.assertIn('47000.00', result.text)
+        self.assertIn('47,000.00', result.text)
         self.assertIn('Run 1', result.text)
         self.assertIn('Md. Sumon', result.text)
         self.assertIn('Bank Transfer', result.text)

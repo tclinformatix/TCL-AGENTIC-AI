@@ -30,6 +30,9 @@ httpx==0.28.1
 pypdf==5.1.0
 python-docx==1.1.2
 openpyxl==3.1.5
+# Office 97-2003 (.doc/.xls/.ppt), read without running anything in them.
+olefile==0.47
+xlrd==2.0.1
 
 # --- Eval harness ------------------------------------------------------------
 # tests/evals/cases.yaml, read by manage.py run_evals.

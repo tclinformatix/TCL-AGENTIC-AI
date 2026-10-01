@@ -12,9 +12,9 @@ Both tools are `Scope.COMPANY`: ERP has no location dimension on a project, and
 from agent import links
 
 from ...registry import Scope, ToolSpec, register_tool
-from ...results import empty, invalid, ok, unavailable
-from .._erp_http import clean, get, money, name, rows, total_count
-from ._find import ProjectProblem, resolve_project
+from ...results import empty, invalid, layout, ok, unavailable
+from .._erp_http import clean, fetch_all, get, money, name, rows, total_count
+from ._find import ProjectProblem, resolve_project, search_projects
 from ._scope import CompanyAmbiguous, CompanyUnavailable, company_problem, resolve_company
 
 PROJECTS = '/api/project-management/projects/fetch-projects/'
@@ -23,7 +23,7 @@ WORKS = '/api/project-management/project-works/fetch-project-works/'
 #: How many rows a result may name before it stops being readable. Past this
 #: the assistant says how many there are and points at the page, which is what
 #: a person wanted anyway -- nobody reads the fortieth line of a chat bubble.
-LIST_LIMIT = 15
+LIST_LIMIT = 100
 
 
 def find_project(arguments, context):
@@ -33,13 +33,16 @@ def find_project(arguments, context):
     except (CompanyUnavailable, CompanyAmbiguous) as exc:
         return company_problem(exc)
 
-    params = {'company_id': company_id, 'page_size': 50}
     term = (arguments.get('search') or '').strip()
+    truncated = False
     if term:
-        params['search'] = term
-
-    payload = get(PROJECTS, context, params)
-    found = rows(payload, 'projects')
+        found = search_projects(context, company_id, term, fetch=get)
+        total = len(found or ())
+    else:
+        # Every page: "list all projects" answered from the first fifty was a
+        # list that silently stopped.
+        found, total, truncated = fetch_all(
+            PROJECTS, context, {'company_id': company_id}, 'projects', fetch=get)
     if found is None:
         return unavailable(
             "ERP returned a project list this assistant could not read. Tell "
@@ -53,7 +56,7 @@ def find_project(arguments, context):
             references=(links.projects(),),
         )
 
-    total = total_count(payload, found)
+    total = max(total, len(found))
     lines = []
     for row in found[:LIST_LIMIT]:
         code = clean(row.get('project_code'))
@@ -70,6 +73,9 @@ def find_project(arguments, context):
         lines.append(', '.join(parts))
 
     more = f'\n(and {total - LIST_LIMIT} more)' if total > LIST_LIMIT else ''
+    if truncated:
+        more += (f'\nOnly the first {len(found)} of {total} could be read; the '
+                 f'rest are on the Projects screen.')
 
     # One deep link per project only when there are few enough for a rail of
     # chips to help rather than to be a wall -- the same threshold the leave
@@ -86,6 +92,20 @@ def find_project(arguments, context):
         f'{total} project(s){wanted}:\n' + '\n'.join(lines) + more,
         data=found,
         references=links.references(*chips, links.projects()),
+        display=layout(
+            title=f'Projects{wanted}',
+            facts=[('Projects', total)],
+            columns=('Project', 'Code', 'Type', 'Location', 'Works'),
+            align=('', '', '', '', 'right'),
+            rows=[
+                (clean(row.get('project_name')), clean(row.get('project_code')),
+                 clean(row.get('project_type_name'), ''),
+                 clean(row.get('location_name'), ''),
+                 '' if row.get('works_count') is None else row.get('works_count'))
+                for row in found
+            ],
+            total=total,
+        ),
     )
 
 

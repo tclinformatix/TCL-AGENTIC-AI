@@ -154,7 +154,8 @@ def _which_one(candidates, arguments, company_id):
             stage=Stage.PREVIEW,
             option_argument='item_reference',
             arguments={'company': arguments.get('company') or '',
-                       'boq_code': arguments.get('boq_code') or ''},
+                       'boq_code': arguments.get('boq_code') or '',
+                       'details': arguments.get('details') or ''},
             references=links.references(links.boq_list()),
         ),
     )
@@ -166,22 +167,23 @@ CARD_LIMIT = 6
 
 def _fetch(context, company_id, header, search):
     """The candidate lines, or ``(None, problem)``."""
-    params = {'company_id': company_id, 'page_size': 500}
+    params = {'company_id': company_id}
     if header:
         params['boq_header_code'] = header
     if search:
         params['search'] = search
 
+    from .._erp_http import fetch_all
     try:
-        payload = get(LINES, context, params)
+        found, _total, _truncated = fetch_all(
+            LINES, context, params, 'boq_header_line_items', fetch=get,
+        )
     except Exception:
         return None, unavailable(
             'The BOQ could not be read, so nothing has been worked out. Tell '
             'the user to try again shortly.'
         )
 
-    from .._erp_http import rows as read_rows
-    found = read_rows(payload, 'boq_header_line_items')
     if found is None:
         return None, unavailable(
             'ERP returned the BOQ lines in a shape this assistant could not read.'
@@ -287,15 +289,32 @@ def build_budget_preview(arguments, context):
             note='Tell the user the BOQ line needs that filling in first.',
         )
 
+    # What the user has said about the work, alongside what the BOQ line
+    # says. Until this was passed on, a line described only as "picket brick"
+    # could never be budgeted: the tool read the line and nothing else, so
+    # whatever the user added in reply had no way in and the same refusal came
+    # back every time.
+    details = ' '.join(str(arguments.get('details') or '').split())
+    if details:
+        description = f'{description}\nThe user adds: {details}'.strip()
+
     try:
         components, needs = decompose.decompose(
             description, unit, str(boq_quantity), str(line.get('item_name') or ''),
         )
     except decompose.CannotDecompose as exc:
+        logger.info('Could not decompose BOQ line %s: %s', line.get('code'), exc)
         return invalid(
-            str(exc),
-            note='Tell the user exactly this, and ask what the item covers so '
-                 'you can try again with a fuller description.',
+            f'The budget for "{_label(line)}" could not be worked out '
+            f'automatically from its description.',
+            note='Nothing is wrong with the BOQ line. Tell the user this in '
+                 'one sentence, then offer the two ways forward: they can name '
+                 'the budget items themselves -- each item with its quantity '
+                 'and rate -- and you add them with add_budget_item; or they '
+                 'can say in a sentence what the work includes and you try '
+                 'again with that in `details`. Do NOT ask for a list of '
+                 'dimensions, sizes, mixes or specifications: none of that is '
+                 'needed to add a budget item.',
         )
 
     components, unresolved = resolve.resolve_all(components, context, company_id)
@@ -364,8 +383,10 @@ def build_budget_preview(arguments, context):
             f'None of the components for this item match anything in your item '
             f'catalogue, so there is nothing that can be budgeted yet. '
             f'{" ".join(warnings[:2])}',
-            note='Tell the user the items need creating in the catalogue first, '
-                 'and point them at it.',
+            note='Tell the user which items are missing from the Item '
+                 'Catalogue and offer to add them with create_catalogue_item, '
+                 'then budget the line again. If they already know the item, '
+                 'quantity and rate, add_budget_item adds it directly.',
             data={'summary': summary, 'unresolved': unresolved},
             references=links.references(links.budget_list()),
         )
@@ -500,7 +521,7 @@ def build_budget(arguments, context):
         note='Do not describe the result -- nothing has been saved. Say the '
              'lines are being checked and that the user is being taken to '
              'them to confirm.',
-        data={'bulk_job_id': str(job)},
+        data={'bulk_job_id': str(job), 'budget_header_id': str(header_id)},
         references=links.references(destination, links.budget_list()),
     )
 
@@ -537,6 +558,14 @@ register_tool(ToolSpec(
                     'Which BOQ the line is on, e.g. BOQH-2609-0001. Only when '
                     'the user named the BOQ itself. A BOQI- code is a line, '
                     'not a BOQ — that goes in item_reference.'
+                ),
+            },
+            'details': {
+                'type': 'string',
+                'description': (
+                    'Anything the user has said about what the work includes '
+                    '— materials, sizes, mix, what is in or out of scope. '
+                    'Pass their words; it is read alongside the BOQ line.'
                 ),
             },
             'company': {

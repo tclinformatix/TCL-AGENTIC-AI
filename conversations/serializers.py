@@ -161,5 +161,5 @@ class InteractionResponseSerializer(serializers.Serializer):
     # loses the protection against a double-click becoming a double-approval.
     # Bounded because it is stored in a unique-indexed column.
     idempotency_key = serializers.CharField(
-        max_length=64, required=False, allow_blank=True,
+        max_length=128, required=False, allow_blank=True,
     )

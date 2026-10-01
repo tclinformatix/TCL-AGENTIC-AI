@@ -46,12 +46,14 @@ process start. **A module left out of the list below is an ability the
 assistant silently does not have** -- no error, no log line, just a tool the
 model is never offered and a user told it cannot be done.
 """
-from . import attendance, datasets, discovery, leave_approval, leave_hr, leave_self, reports  # noqa: F401
-from .erp import (analytics, boq, boq_import, budget_build, budgets,  # noqa: F401
-                  create, fix_rows, projects)
+from . import (attendance, datasets, discovery, documents, leave_approval,  # noqa: F401
+               leave_hr, leave_self, locations, reports)
+from .erp import (analytics, boq, boq_import, budget_build, budget_items,  # noqa: F401
+                  budgets, catalogue, create, fix_rows, projects)
 
 __all__ = [
-    'attendance', 'datasets', 'discovery', 'leave_approval', 'leave_hr', 'leave_self',
-    'reports', 'analytics', 'boq', 'boq_import', 'budget_build', 'budgets', 'create',
+    'attendance', 'datasets', 'discovery', 'documents', 'locations', 'leave_approval', 'leave_hr', 'leave_self',
+    'reports', 'analytics', 'boq', 'boq_import', 'budget_build', 'budget_items',
+    'budgets', 'catalogue', 'create',
     'projects',
 ]

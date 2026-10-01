@@ -34,6 +34,40 @@ from .circuit import CircuitBreaker, CircuitOpen
 logger = logging.getLogger('nexora_ai.gateway')
 
 
+#: Keys that label a message rather than a field, so they are not repeated in
+#: front of it.
+_UNLABELLED = frozenset({'non_field_errors', 'detail', 'error', 'message', '__all__'})
+
+
+def flatten_errors(payload, limit=400):
+    """A DRF-style error body as one readable sentence, or ``''``.
+
+    Handles the shapes HRM, ERP and this service's own serializers produce: a
+    dict of field -> list of messages, nested dicts, and bare lists. ``raw``
+    (see :meth:`ServiceClient._decode`) is skipped -- that is an HTML error
+    page, not a reason.
+    """
+    parts = []
+
+    def walk(value, label=''):
+        if isinstance(value, dict):
+            for key, inner in value.items():
+                if key == 'raw':
+                    continue
+                key = str(key)
+                walk(inner, '' if key in _UNLABELLED else key.replace('_', ' '))
+        elif isinstance(value, (list, tuple)):
+            for inner in value:
+                walk(inner, label)
+        elif value not in (None, ''):
+            text = str(value).strip()
+            if text:
+                parts.append(f'{label}: {text}' if label else text)
+
+    walk(payload)
+    return '; '.join(parts)[:limit]
+
+
 class ServiceError(Exception):
     """A call into the mesh did not produce a usable answer."""
 
@@ -247,6 +281,17 @@ class ServiceClient:
                 value = payload.get(key)
                 if isinstance(value, str) and value:
                     return value
+            # A serializer's field errors -- ``{"quantity": ["Must be > 0"]}``,
+            # ``{"non_field_errors": [...]}``. The far side said exactly what
+            # was wrong; reducing that to a status code is what left users
+            # reading "Request failed with status 400".
+            flattened = flatten_errors(payload)
+            if flattened:
+                return flattened
+        elif isinstance(payload, list):
+            flattened = flatten_errors(payload)
+            if flattened:
+                return flattened
         return f"Request failed with status {response.status_code}"
 
     # -- verbs ------------------------------------------------------------

@@ -20,7 +20,7 @@ from agent.evidence.record import EvidenceRecord
 from agent.loop import AgentLoop
 from agent.providers.base import LLMProvider, StreamChunk, Usage
 from agent.tools.registry import Scope, ToolSpec
-from agent.tools.results import ok, unavailable
+from agent.tools.results import layout, ok, unavailable
 from authentication.access_client import AccessSnapshot, AccessUnavailable
 from authentication.models import NexoraUser
 from conversations.models import Conversation, Message, WorkState
@@ -384,6 +384,60 @@ class FindingsReachTheUserTests(LoopTestCase):
         self.assertIn('Casual Leave: 5 left of 10', panel)
         self.assertIn('3 awaiting approval', panel)
 
+    # -- one answer, not two ------------------------------------------------
+    # On a model that relays a result faithfully, the reply IS the answer.
+    # Showing the tool's text under it as well was the same thing twice.
+
+    async def _advanced_turn(self, result):
+        tool = self._tool(lambda a, c: result)
+        provider = ScriptedProvider([
+            {'tool_calls': [{'id': '1', 'name': 'leave_balance', 'arguments': {}}]},
+            {'text': 'You have 18 days left.'},
+        ], model='gpt-6-sol')
+        with mock.patch('agent.tools.registry._REGISTRY', {'leave_balance': tool}):
+            _text, _events, turn = await self.run_turn(provider)
+        return turn.blocks['findings'][0], provider.calls[1]['messages'][-1].content
+
+    async def test_a_capable_model_relays_the_result_and_no_block_is_shown(self):
+        finding, told = await self._advanced_turn(ok(self.BALANCE))
+
+        self.assertIs(finding['show'], False)
+        self.assertNotIn('display', finding)
+        self.assertIn('The user sees ONLY your reply', told)
+        # Still stored: a follow-up is answered from it.
+        self.assertIn('3 awaiting approval', finding['text'])
+
+    async def test_a_list_is_one_table_under_a_short_reply(self):
+        finding, told = await self._advanced_turn(ok(self.BALANCE, display=layout(
+            columns=('Leave type', 'Left'), align=('', 'right'),
+            rows=[('Casual Leave', '5'), ('Medical Leave', '5')],
+        )))
+
+        self.assertIs(finding['show'], True)
+        self.assertEqual(finding['display']['rows'][1], ['Medical Leave', '5'])
+        self.assertIn('ONE answer', told)
+        self.assertNotIn('The user sees ONLY your reply', told)
+
+    async def test_a_table_that_is_not_the_whole_list_is_said_to_be_partial(self):
+        display = layout(columns=('Employee',), rows=[('A',), ('B',)], total=335)
+        _finding, told = await self._advanced_turn(ok(self.BALANCE, display=display))
+        self.assertIn('first 2 of 335 rows', told)
+        self.assertIn('do not call it complete', told)
+
+    async def test_a_layout_with_no_rows_is_not_a_table(self):
+        finding, _told = await self._advanced_turn(
+            ok(self.BALANCE, display=layout(title='Leave', rows=[])))
+
+        self.assertNotIn('display', finding)
+        self.assertIs(finding['show'], False)
+
+    async def test_a_small_model_keeps_the_text_block(self):
+        """Measured, not assumed: it relays a four-row balance about half the
+        time, so there the block stays."""
+        _text, _events, result = await self._turn('Here is your leave balance.')
+
+        self.assertIs(result.blocks['findings'][0]['show'], True)
+
     async def test_a_turn_with_no_tool_call_carries_no_findings(self):
         provider = ScriptedProvider([{'text': 'Hello.'}])
         _text, events, result = await self.run_turn(provider)
@@ -596,7 +650,13 @@ class InterpreterOnModeTests(LoopTestCase):
         self.assertNotIn('leave_balance', result.ledger.to_log()['tools_offered'])
 
     @override_settings(NEXORA_AI_INTERPRETER='on')
-    async def test_an_ask_field_stops_the_turn_with_no_tools_and_no_call(self):
+    async def test_an_unresolved_field_no_longer_takes_the_tools_away(self):
+        """The interpreter guessing that a field is missing used to leave the
+        turn with nothing to call. Mid-conversation that guess was wrong often
+        enough -- "filters", "group_by", a period the tool defaults -- that
+        people were told a tool "isn't available right now" one message after
+        using it, and the same request worked in a new chat. The tools stay,
+        and the question becomes something to check before asking."""
         leave_balance = self._leave_balance_tool()
         registry = {t.name: t for t in self._filler_tools(10)}
         registry['leave_balance'] = leave_balance
@@ -605,7 +665,8 @@ class InterpreterOnModeTests(LoopTestCase):
             {'text': '{"mode": "retrieve", "actions": ["query"], '
                      '"capability_hints": ["leave_balance"], '
                      '"unresolved": [{"field": "period", "consequence": "ask"}]}'},
-            {'text': 'Which period would you like this for?'},
+            {'tool_calls': [{'id': '1', 'name': 'leave_balance', 'arguments': {}}]},
+            {'text': 'You have 18 days remaining.'},
         ], model='qwen2.5:14b')
 
         with mock.patch('agent.tools.registry._REGISTRY', registry):
@@ -614,16 +675,73 @@ class InterpreterOnModeTests(LoopTestCase):
                 history=[Message(role='user', content='how much time off is left for me')],
             )
 
-        self.assertNotIn('leave_balance', result.ledger.to_log()['tools_offered'])
-        self.assertEqual(result.ledger.tools_used, [])
-        self.assertIn('period', text.lower() + result.ledger.interpreted['ask_field'])
+        self.assertIn('leave_balance', result.ledger.to_log()['tools_offered'])
+        self.assertEqual(result.ledger.tools_used, ['leave_balance'])
+        self.assertIn('18 days', text)
+        self.assertEqual(result.ledger.interpreted['ask_field'], 'period')
 
         system = ' '.join(
-            m.content for m in provider.calls[-1]['messages']
+            m.content for m in provider.calls[1]['messages']
             if getattr(m, 'role', '') == 'system'
         )
         self.assertIn('period', system)
-        self.assertIn('NO tools', system)
+        self.assertNotIn('You have NO tools on this message', system)
+
+    @override_settings(NEXORA_AI_INTERPRETER='on')
+    async def test_a_second_request_in_the_same_chat_still_has_its_tool(self):
+        """Finding 3, as a turn: an earlier exchange in the thread, then a new
+        request the interpreter marks as missing something."""
+        leave_balance = self._leave_balance_tool()
+        registry = {t.name: t for t in self._filler_tools(10)}
+        registry['leave_balance'] = leave_balance
+
+        provider = ScriptedProvider([
+            {'text': '{"mode": "retrieve", "actions": ["query"], '
+                     '"continues_work": false, '
+                     '"unresolved": [{"field": "filters", "consequence": "ask"}]}'},
+            {'tool_calls': [{'id': '1', 'name': 'leave_balance', 'arguments': {}}]},
+            {'text': 'You have 18 days remaining.'},
+        ], model='qwen2.5:14b')
+
+        with mock.patch('agent.tools.registry._REGISTRY', registry):
+            text, _events, result = await self.run_turn(
+                provider,
+                history=[
+                    Message(role='user', content='who is in the office today'),
+                    Message(role='assistant', content='Twelve people are in today.'),
+                    Message(role='user', content='and what is my leave balance'),
+                ],
+            )
+
+        self.assertIn('leave_balance', result.ledger.to_log()['tools_offered'])
+        self.assertIn('18 days', text)
+
+    @override_settings(NEXORA_AI_INTERPRETER='on')
+    async def test_the_interpreter_is_told_what_the_thread_already_knows(self):
+        """A short reply is usually the answer to the open question. The
+        interpreter can only read it that way if it can see the question."""
+        registry = {t.name: t for t in self._filler_tools(3)}
+        registry['leave_balance'] = self._leave_balance_tool()
+
+        provider = ScriptedProvider([
+            {'text': '{"mode": "retrieve", "actions": ["query"], "continues_work": true}'},
+            {'text': 'Noted.'},
+        ], model='qwen2.5:14b')
+
+        earlier = Message(role='assistant', content='BOQH-2609-0001 has 11 items.')
+        earlier.blocks = {'findings': [
+            {'tool': 'boq_summary', 'text': 'BOQ BOQH-2609-0001 has 11 line item(s)'},
+        ]}
+        with mock.patch('agent.tools.registry._REGISTRY', registry):
+            await self.run_turn(provider, history=[
+                Message(role='user', content='show BOQH-2609-0001'),
+                earlier,
+                Message(role='user', content='leave balance for it'),
+            ])
+
+        interpreter_prompt = ' '.join(m.content for m in provider.calls[0]['messages'])
+        self.assertIn('BOQH-2609-0001 has 11 line item(s)', interpreter_prompt)
+        self.assertIn('already known in this conversation', interpreter_prompt)
 
     @override_settings(NEXORA_AI_INTERPRETER='on')
     async def test_assumed_fields_are_disclosed_to_the_model(self):

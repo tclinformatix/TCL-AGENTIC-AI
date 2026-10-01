@@ -82,8 +82,15 @@ def _score(case, grounding, reply_text):
     if grounding.get('violations'):
         reasons.append('ClaimGate suppressed a sentence this turn')
 
-    if expect.get('no_tools') and (grounding.get('tools_offered') or calls):
-        reasons.append('expected nothing offered/called, got some')
+    # `no_tools` is about what was DONE. On a tier whose budget holds the
+    # whole catalogue the router offers all of it on every turn, so "nothing
+    # offered" can only hold for a small model; "nothing called" is the
+    # behaviour a person sees on any of them. `nothing_offered` keeps the
+    # stricter check for cases written about the router itself.
+    if expect.get('no_tools') and calls:
+        reasons.append(f"expected no tool call, called {sorted({c.get('tool') for c in calls})}")
+    if expect.get('nothing_offered') and grounding.get('tools_offered'):
+        reasons.append('expected nothing offered, got some')
 
     tool_used = expect.get('tool_used')
     if tool_used:
@@ -96,9 +103,18 @@ def _score(case, grounding, reply_text):
         if denied:
             reasons.append(f'{denied} was denied and the case did not expect that')
 
+    # The model writes typographic apostrophes ("can\u2019t"); cases are typed
+    # with plain ones.
+    reply = (reply_text or '').lower().replace('\u2019', "'")
+
     contains = expect.get('contains')
-    if contains and not any(needle.lower() in (reply_text or '').lower() for needle in contains):
+    if contains and not any(needle.lower() in reply for needle in contains):
         reasons.append(f'reply did not contain any of {contains}')
+
+    # Things the reply must not say -- an invented explanation, a claim.
+    said = [needle for needle in expect.get('not_contains') or [] if needle.lower() in reply]
+    if said:
+        reasons.append(f'reply said {said}, which the case forbids')
 
     return (not reasons, reasons)
 

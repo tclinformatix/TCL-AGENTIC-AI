@@ -1,6 +1,7 @@
 from django.urls import path
 
 from .views import (
+    AttachmentFileView,
     AttachmentUploadView,
     ConversationDetailView,
     ConversationListCreateView,
@@ -27,4 +28,5 @@ urlpatterns = [
         name='interaction-respond',
     ),
     path('attachments/', AttachmentUploadView.as_view(), name='attachment-upload'),
+    path('attachments/<uuid:pk>/file/', AttachmentFileView.as_view(), name='attachment-file'),
 ]

@@ -125,6 +125,14 @@ class ToolResult:
     #: is the thing the frontend deliberately does not do.
     references: tuple = field(default_factory=tuple)
 
+    #: The same answer as ``text``, laid out for a person: a title, a few
+    #: headline figures, a table of rows, and notes -- see :func:`layout`.
+    #: The findings panel renders this when it is present and falls back to
+    #: ``text`` when it is not. ``text`` stays the single thing the model
+    #: reads; this never reaches the prompt, so nothing here can be a figure
+    #: the model has not also been given.
+    display: object = None
+
     #: Durable, structured facts this call actually retrieved, as
     #: :class:`~agent.evidence.record.EvidenceRecord`. Additive: the tools
     #: that predate Phase 4 return nothing here and are unaffected -- ``text``
@@ -204,6 +212,41 @@ class ToolResult:
 
 
 # -- constructors, so a handler never has to remember the field names --------
+
+#: Rows a table carries to the browser. Past this the table says how many
+#: were left out, the same way ``text`` does.
+DISPLAY_ROWS = 200
+
+
+def layout(title='', facts=(), columns=(), rows=(), align=(), notes=(), total=None):
+    """A result laid out for the findings panel.
+
+    ``facts`` are ``(label, value)`` pairs for the headline figures. ``rows``
+    are lists of cell strings under ``columns``; ``align`` marks a column
+    ``'right'`` for figures. Everything is a string already formatted in
+    Python -- the browser lays it out and computes nothing.
+
+    One paragraph of running text was the alternative, and it is what this
+    replaces: "has 1 budget item(s) in budget ... planned at 70,000.00 --
+    70,000.00 raw material. - 1st Class Brick: 5,000 Hr. @ 14.00 = ..." is
+    every figure a person wants, in a shape nobody can scan.
+    """
+    rows = [[('' if cell is None else str(cell)) for cell in row] for row in rows]
+    shown = rows[:DISPLAY_ROWS]
+    count = total if total is not None else len(rows)
+    return {
+        'title': str(title or ''),
+        'facts': [{'label': str(label), 'value': str(value)}
+                  for label, value in facts if value not in (None, '')],
+        'columns': [str(column) for column in columns],
+        'align': list(align),
+        'rows': shown,
+        'row_count': count,
+        'notes': [str(note) for note in notes if note]
+                 + ([f'Showing {len(shown)} of {count} rows.']
+                    if count > len(shown) else []),
+    }
+
 
 def ok(text, data=None, scope_note='', **kwargs):
     return ToolResult(Status.OK, text=text, data=data, scope_note=scope_note, **kwargs)

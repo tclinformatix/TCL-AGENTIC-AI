@@ -420,3 +420,56 @@ class AttachmentTests(AuthenticatedAPITestCase):
         attachment = Attachment.objects.get()
         self.assertNotIn('..', attachment.file.name)
         self.assertIn(str(attachment.id), attachment.file.name)
+
+    # -- opening a file again ----------------------------------------------
+
+    def _file_url(self, attachment_id):
+        return reverse('conversations:attachment-file', args=[attachment_id])
+
+    def _stored(self, **kwargs):
+        from conversations.models import Attachment
+        attachment = Attachment.objects.get(pk=self.upload(**kwargs).json()['id'])
+        self.addCleanup(lambda: attachment.file.delete(save=False))
+        return attachment
+
+    def test_the_owner_gets_their_file_back(self):
+        attachment = self._stored(name='lease.txt', content=b'Rent: 40,000.')
+
+        response = self.client.get(self._file_url(attachment.id), **self.auth)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(b''.join(response.streaming_content), b'Rent: 40,000.')
+        self.assertEqual(response['Content-Type'], 'text/plain')
+        self.assertIn('lease.txt', response['Content-Disposition'])
+
+    def test_a_file_is_never_served_for_the_browser_to_render(self):
+        """Uploaded bytes, on an API origin: a download, and not sniffed."""
+        attachment = self._stored()
+
+        response = self.client.get(self._file_url(attachment.id), **self.auth)
+
+        self.assertTrue(response['Content-Disposition'].startswith('attachment'))
+        self.assertEqual(response['X-Content-Type-Options'], 'nosniff')
+
+    def test_someone_elses_file_does_not_exist(self):
+        attachment = self._stored()
+        self.as_other_user()
+
+        response = self.client.get(self._file_url(attachment.id), **self.auth)
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_a_file_needs_a_signed_in_user(self):
+        attachment = self._stored()
+
+        response = self.client.get(self._file_url(attachment.id))
+
+        self.assertIn(response.status_code, (401, 403))
+
+    def test_a_row_whose_file_is_gone_says_so(self):
+        attachment = self._stored()
+        attachment.file.delete(save=False)
+
+        response = self.client.get(self._file_url(attachment.id), **self.auth)
+
+        self.assertEqual(response.status_code, 410)

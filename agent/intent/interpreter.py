@@ -45,6 +45,10 @@ no markdown fence. Fields:
   "capability_hints": ["names from the list below that sound relevant -- [] if none do"]
 }
 
+Only list a field as "unresolved" with "ask" when the request truly cannot \
+start without it. A tool that takes optional filters, a grouping, or a \
+period it can default does not need them asked for -- leave those out.
+
 Never invent a date. Name a period by its "kind" above and nothing computes \
 the actual dates but Python. Never invent an id for a person, project, or \
 record -- put the name in "entities" and let the tool resolve it."""
@@ -56,7 +60,7 @@ def _capability_block(allowed_specs):
         'This person currently has no tools available.'
 
 
-def build_messages(message_text, allowed_specs, recent_turns=()):
+def build_messages(message_text, allowed_specs, recent_turns=(), context_notes=()):
     """The prompt for the interpreter call. Pure, and unit-testable without a
     model: everything a test wants to assert about *what is asked* lives
     here, and everything about *what came back* lives in :func:`interpret`.
@@ -73,12 +77,25 @@ def build_messages(message_text, allowed_specs, recent_turns=()):
     )
     context_lines = [f'{role}: {text}' for role, text in recent_turns]
     context_block = ('Recent turns:\n' + '\n'.join(context_lines) + '\n\n') if context_lines else ''
+    notes = [note for note in context_notes if note]
+    if notes:
+        # What the turns above do not show: cards on screen, data already
+        # fetched, the question still open. A short message is usually the
+        # answer to that question, and must not be read as a fresh request
+        # with everything missing.
+        context_block += (
+            'What else is already known in this conversation. If the message '
+            'answers a question that is open here, set "continues_work" true '
+            'and do NOT list as "unresolved" anything this context or the '
+            'earlier turns already supply:\n' + '\n\n'.join(notes) + '\n\n'
+        )
 
     user = f'{_capability_block(allowed_specs)}\n\n{context_block}Message: {message_text}'
     return [ChatMessage(role='system', content=system), ChatMessage(role='user', content=user)]
 
 
-async def interpret(provider, budget, message_text, allowed_specs, recent_turns=()):
+async def interpret(provider, budget, message_text, allowed_specs, recent_turns=(),
+                    context_notes=()):
     """The :class:`~agent.intent.spec.RequestSpec` for one message.
 
     Returns the safe default spec -- never raises -- when: the tier does not
@@ -91,7 +108,7 @@ async def interpret(provider, budget, message_text, allowed_specs, recent_turns=
     if budget.tier == Tier.MINIMAL:
         return RequestSpec()
 
-    messages = build_messages(message_text, allowed_specs, recent_turns)
+    messages = build_messages(message_text, allowed_specs, recent_turns, context_notes)
     try:
         result = await provider.complete(messages)
     except ProviderError as exc:

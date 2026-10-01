@@ -482,9 +482,36 @@ class AgentRuntime:
 
     @sync_to_async
     def _load_attachments(self, user_message):
+        """This message's files, then the conversation's earlier ones.
+
+        Earlier ones are marked ``earlier`` so the prompt can say which is
+        which and the router can tell "sent a file with this message" from
+        "sent one a while ago". They used to be absent altogether: a file was
+        visible on the turn it arrived with and never again, so "explain it"
+        one message later was answered with "please attach it here".
+        """
+        from conversations.models import Attachment
+        from conversations.tasks import ensure_extracted
+
         if user_message is None:
             return []
-        return list(user_message.attachments.all())
+
+        current = [ensure_extracted(a) for a in user_message.attachments.all()]
+        for attachment in current:
+            attachment.earlier = False
+
+        keep = getattr(settings, 'NEXORA_AI_CARRIED_ATTACHMENTS', 6)
+        earlier = list(
+            Attachment.objects
+            .filter(conversation=self.conversation, message__isnull=False)
+            .exclude(message=user_message)
+            .order_by('-created_at')[:keep]
+        )
+        for attachment in earlier:
+            ensure_extracted(attachment)
+            attachment.earlier = True
+
+        return current + earlier
 
     @sync_to_async
     def _complete(self, assistant, result, partial, started):

@@ -157,6 +157,50 @@ def _named(source, key):
     return None
 
 
+#: ERP clamps ``page_size`` to this whatever is asked for (see
+#: ``system_manager/utils/pagination_utils.py``). Asking for 500 and reading
+#: one page is how a 140-line BOQ was reported as 100 lines with a short total.
+PAGE_SIZE = 100
+
+#: A ceiling on one read, so a list that keeps answering cannot hold a chat
+#: reply open. 2,000 rows is far past anything a person reads in a chat.
+MAX_PAGES = 20
+
+
+def fetch_all(path, context, params, *keys, fetch=None, max_pages=MAX_PAGES):
+    """Every row of a paginated ERP list: ``(rows, total, truncated)``.
+
+    ``rows`` is ``None`` when the first page could not be read -- the same
+    "unreadable, not empty" meaning as :func:`rows`. ``total`` is ERP's own
+    count, so a caller can say "showing N of M" truthfully. ``truncated`` is
+    true only when the ceiling stopped the read early.
+
+    ``fetch`` is the caller's own ``get``, passed in so a test that patches
+    ``module.get`` still intercepts every page.
+    """
+    fetch = fetch or get
+    query = dict(params or {})
+    query['page_size'] = PAGE_SIZE
+    query.pop('page', None)
+
+    payload = fetch(path, context, query)
+    found = rows(payload, *keys)
+    if found is None:
+        return None, 0, False
+
+    collected = list(found)
+    total = total_count(payload, collected)
+    page = 1
+    while len(collected) < total and page < max_pages:
+        page += 1
+        more = rows(fetch(path, context, {**query, 'page': page}), *keys)
+        if not more:
+            break
+        collected.extend(more)
+
+    return collected, max(total, len(collected)), len(collected) < total
+
+
 def body(payload):
     """The object inside a response, whether or not it is wrapped in ``data``."""
     if not isinstance(payload, dict):

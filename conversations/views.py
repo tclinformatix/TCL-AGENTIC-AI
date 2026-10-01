@@ -18,7 +18,7 @@ import logging
 
 from asgiref.sync import async_to_sync, sync_to_async
 from django.conf import settings
-from django.http import JsonResponse, StreamingHttpResponse
+from django.http import FileResponse, JsonResponse, StreamingHttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils.decorators import method_decorator
 from django.views import View
@@ -40,8 +40,9 @@ from authentication.permissions import (
 )
 
 from agent.tools.confirmed import execute_confirmed
+from service_gateway.client import flatten_errors
 
-from . import throttling
+from . import throttling, uploads
 from .models import Attachment, Conversation, Message, PendingInteraction
 from .serializers import (
     AttachmentSerializer,
@@ -420,7 +421,15 @@ class InteractionRespondView(View):
 
         serializer = InteractionResponseSerializer(data=payload)
         if not serializer.is_valid():
-            return JsonResponse(serializer.errors, status=400)
+            # Under ``error`` like every other refusal here: the browser reads
+            # that one key, and a bare field dict reached the user as "That
+            # could not be completed (400)".
+            return JsonResponse(
+                {'error': flatten_errors(serializer.errors)
+                          or 'That response could not be read.',
+                 'fields': serializer.errors},
+                status=400,
+            )
 
         conversation = await self._get_conversation(pk, user.id)
         if conversation is None:
@@ -613,11 +622,21 @@ class AttachmentUploadView(APIView):
                 status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             )
 
-        # An allowlist. Guessing at the bytes of an unrecognised type is how an
-        # upload endpoint becomes an interesting target.
-        if upload.content_type not in settings.ALLOWED_UPLOAD_TYPES:
+        # What the file is, read from the file. The browser's Content-Type and
+        # the file name are both the sender's own claim -- see `uploads`.
+        try:
+            content_type = uploads.identify(upload)
+        except uploads.Rejected as refused:
             return Response(
-                {'error': f'{upload.content_type} files are not supported.'},
+                {'error': refused.message},
+                status=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            )
+        # Still an allowlist, on top of that: a deployment can narrow what it
+        # takes, and a kind this service learns to recognise is not accepted
+        # anywhere until it is named there.
+        if content_type not in settings.ALLOWED_UPLOAD_TYPES:
+            return Response(
+                {'error': 'That kind of file is not supported.'},
                 status=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
             )
 
@@ -640,8 +659,8 @@ class AttachmentUploadView(APIView):
             uploaded_by_id=request.user.id,
             file=upload,
             # Truncated, never used as a path -- see attachment_upload_path.
-            original_name=upload.name[:255],
-            content_type=upload.content_type,
+            original_name=uploads.safe_name(upload.name),
+            content_type=content_type,
             size_bytes=upload.size,
             checksum=digest.hexdigest(),
         )
@@ -656,3 +675,45 @@ class AttachmentUploadView(APIView):
         return Response(
             AttachmentSerializer(attachment).data, status=status.HTTP_201_CREATED
         )
+
+
+class AttachmentFileView(APIView):
+    """Hand a file back to the person who attached it.
+
+    The chip in the transcript opens it: a file somebody sent is theirs to
+    look at again, and "what did I upload?" should not need the original.
+
+    Owner only, and answered as 404 for anyone else -- the same reply as for
+    an id that does not exist, so the endpoint does not confirm which ids are
+    real.
+
+    Always sent as a download (``Content-Disposition: attachment``) with
+    ``nosniff``, never inline: these are bytes a user uploaded, and this
+    origin holds an API, so nothing here should be rendered by a browser that
+    navigated to it. The app decides what it can preview and does so from the
+    bytes, in its own page.
+    """
+
+    permission_classes = [HasNexoraAIAccess]
+
+    def get(self, request, pk):
+        attachment = get_object_or_404(
+            Attachment, pk=pk, conversation__user_id=request.user.id,
+        )
+        try:
+            handle = attachment.file.open('rb')
+        except (FileNotFoundError, ValueError):
+            # The row outlived its file -- retention, or a storage that was
+            # cleared. Said plainly rather than as a 500.
+            return Response(
+                {'error': 'This file is no longer stored.'},
+                status=status.HTTP_410_GONE,
+            )
+
+        response = FileResponse(
+            handle, as_attachment=True, filename=attachment.original_name,
+            content_type=attachment.content_type or 'application/octet-stream',
+        )
+        response['X-Content-Type-Options'] = 'nosniff'
+        response['Cache-Control'] = 'private, no-store'
+        return response

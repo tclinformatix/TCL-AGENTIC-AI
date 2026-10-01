@@ -39,6 +39,9 @@ CACHES = {
     }
 }
 
+# No vision reads in tests: a scanned attachment must not reach for a model.
+NEXORA_AI_ATTACHMENT_VISION = 'off'
+
 CELERY_TASK_ALWAYS_EAGER = True
 CELERY_TASK_EAGER_PROPAGATES = True
 CELERY_BROKER_URL = 'memory://'
