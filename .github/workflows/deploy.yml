@@ -75,14 +75,9 @@ jobs:
 
             # Served by uvicorn, not gunicorn: the chat endpoint streams over
             # SSE and holds a connection open for the length of a generation.
-            # The units are created once by deploy/setup_server.sh; stop with a
-            # pointer to it rather than systemd's bare "Unit not found".
-            if ! systemctl cat nexora-ai.tclinformatix.service >/dev/null 2>&1; then
-              echo "nexora-ai.tclinformatix.service is not installed. Run once on the server:"
-              echo "  sudo bash /root/app/nexora/backend/nexora.ai/deploy/setup_server.sh"
-              exit 1
-            fi
-            sudo systemctl restart nexora-ai.tclinformatix.service
+            # /etc/systemd/system/nexora.ai.service runs uvicorn on 127.0.0.1:8100;
+            # the Celery programs live in /etc/supervisor/conf.d/nexora.ai.conf.
+            sudo systemctl restart nexora.ai.service
             sudo systemctl reload nginx
             supervisorctl restart nexora-ai-celery-worker nexora-ai-celery-beat
 

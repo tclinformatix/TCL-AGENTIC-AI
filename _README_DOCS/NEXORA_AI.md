@@ -310,12 +310,12 @@ Redis database allocation across the whole suite is documented in
 The server needs, once:
 
 - `/root/app/nexora/backend/nexora.ai` with a `venv` and a filled-in `.env`
-- `sudo bash deploy/setup_server.sh`, which creates:
-  - systemd `nexora-ai.tclinformatix.service` running **uvicorn**
-    (`nexora_ai.asgi:application`) on `127.0.0.1:8100`, not gunicorn
-  - nginx for `ai-api.tclinformatix.com`, with **`proxy_buffering off`** —
-    otherwise SSE is buffered and nothing streams
-  - supervisor programs `nexora-ai-celery-worker` and `nexora-ai-celery-beat`
+- systemd `nexora.ai.service` (`/etc/systemd/system/nexora.ai.service`) running
+  **uvicorn** (`nexora_ai.asgi:application`) on `127.0.0.1:8100`, not gunicorn
+- supervisor programs `nexora-ai-celery-worker` and `nexora-ai-celery-beat`
+  (`/etc/supervisor/conf.d/nexora.ai.conf`)
+- nginx for `ai-api.tclinformatix.com`, with **`proxy_buffering off`** on the
+  chat route — otherwise SSE is buffered and nothing streams
 - a DNS A record for `ai-api.tclinformatix.com`, then `certbot --nginx`
 - GitHub secrets: `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`, `VPS_PORT`
 
