@@ -10,6 +10,9 @@ jobs:
     name: SSH Deploy to VPS
     runs-on: ubuntu-latest
     environment: production
+    # The server pulls with this run's GITHUB_TOKEN, which only needs to read the repo.
+    permissions:
+      contents: read
 
     steps:
       - name: Deploy via SSH
@@ -20,54 +23,63 @@ jobs:
           key: ${{ secrets.VPS_SSH_KEY }}
           port: ${{ secrets.VPS_PORT }}
           script_stop: true
+          command_timeout: 45m
           script: |
             set -e
 
+            cd /root/app/nexora/backend/nexora.ai
+
+            # The server's clone has no GitHub credentials of its own, so a plain
+            # `git pull origin` stops at "could not read Username". Pull through
+            # this run's token instead: it is read-only, masked in the log, never
+            # written to .git/config, and expires when the job ends.
+            export GIT_TERMINAL_PROMPT=0
+            REPO_URL="https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+
+            # Retry only the network steps. Everything after them runs under
+            # set -e: a step that fails stops the deploy before the services
+            # restart, so the old version keeps serving. (Inside an
+            # `until deploy` loop bash ignores set -e, which would restart the
+            # services on a half-finished deploy.)
             MAX_RETRIES=3
             RETRY_DELAY=600
             ATTEMPT=0
-
-            deploy() {
-              cd /root/app/nexora/backend/nexora.ai
-              git pull origin production
-              source venv/bin/activate
-              pip install -r requirements.txt --quiet
-
-              # Fail if a model changed without its migration being committed.
-              # HRM runs `makemigrations` on the server instead, which generates
-              # migrations that exist only on that box -- so the next developer
-              # to run it locally produces a conflicting one. Refusing here
-              # turns that into a loud deploy failure with an obvious fix.
-              python3 manage.py makemigrations --check --dry-run
-
-              python3 manage.py migrate --noinput
-              python3 manage.py collectstatic --noinput
-
-              # django_celery_beat reads its schedule from the database, so a
-              # periodic task exists only if something creates the row. Two of
-              # HRM's had never been created in production and the jobs they
-              # drive had simply never run -- silently, for months. This command
-              # is update_or_create throughout and safe to repeat.
-              python3 manage.py register_ai_schedules
-
-              # Prove the mesh still works before taking traffic. A secret that
-              # differs by one character otherwise surfaces as an unexplained
-              # 401 on a user's first message.
-              python3 manage.py check_mesh || echo "WARNING: mesh check failed - see above"
-
-              # Served by uvicorn, not gunicorn: the chat endpoint streams over
-              # SSE and holds a connection open for the length of a generation.
-              sudo systemctl restart nexora-ai.tclinformatix.socket nexora-ai.tclinformatix.service nginx
-              supervisorctl restart nexora-ai-celery-worker nexora-ai-celery-beat
-              echo "Deployment complete!"
-            }
-
-            until deploy; do
+            until git pull "$REPO_URL" production && venv/bin/pip install -r requirements.txt --quiet; do
               ATTEMPT=$((ATTEMPT + 1))
               if [ "$ATTEMPT" -ge "$MAX_RETRIES" ]; then
-                echo "All $MAX_RETRIES attempts failed. Deployment aborted."
+                echo "Fetching code/dependencies failed $MAX_RETRIES times. Deployment aborted."
                 exit 1
               fi
               echo "Attempt $ATTEMPT failed. Retrying in 10 minutes..."
               sleep $RETRY_DELAY
             done
+
+            source venv/bin/activate
+
+            # Fail if a model changed without its migration being committed.
+            # HRM runs `makemigrations` on the server instead, which generates
+            # migrations that exist only on that box -- so the next developer
+            # to run it locally produces a conflicting one. Refusing here
+            # turns that into a loud deploy failure with an obvious fix.
+            python3 manage.py makemigrations --check --dry-run
+
+            python3 manage.py migrate --noinput
+            python3 manage.py collectstatic --noinput
+
+            # django_celery_beat reads its schedule from the database, so a
+            # periodic task exists only if something creates the row. Two of
+            # HRM's had never been created in production and the jobs they
+            # drive had simply never run -- silently, for months. This command
+            # is update_or_create throughout and safe to repeat.
+            python3 manage.py register_ai_schedules
+
+            # Served by uvicorn, not gunicorn: the chat endpoint streams over
+            # SSE and holds a connection open for the length of a generation.
+            sudo systemctl restart nexora-ai.tclinformatix.socket nexora-ai.tclinformatix.service nginx
+            supervisorctl restart nexora-ai-celery-worker nexora-ai-celery-beat
+
+            # Prove the mesh works with the new code. A secret that differs by
+            # one character otherwise surfaces as an unexplained 401 on a user's
+            # first message. HRM and ERP serve health under /api/auth/health/.
+            python3 manage.py check_mesh --endpoint /api/auth/health/ || echo "WARNING: mesh check failed - see above"
+            echo "Deployment complete!"
