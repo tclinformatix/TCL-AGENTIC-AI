@@ -210,11 +210,23 @@ def body(payload):
 
 
 def total_count(payload, found):
-    """How many rows exist, not just how many this page carried."""
+    """How many rows exist, not just how many this page carried.
+
+    ERP paginates two ways. `system_manager/utils/pagination_utils.Pagination`
+    puts ``count`` at the top; `CustomPageNumberPagination` -- every inventory
+    and requisition list -- puts it at ``pagination.total_count`` and has no
+    ``count`` at all. Reading only the first made a 240-transfer list report
+    its first page as the total, and :func:`fetch_all` stop after it.
+    """
     if isinstance(payload, dict):
         for source in (payload, payload.get('data') or {}):
-            if isinstance(source, dict) and isinstance(source.get('count'), int):
+            if not isinstance(source, dict):
+                continue
+            if isinstance(source.get('count'), int):
                 return source['count']
+            pagination = source.get('pagination')
+            if isinstance(pagination, dict) and isinstance(pagination.get('total_count'), int):
+                return pagination['total_count']
     return len(found or ())
 
 

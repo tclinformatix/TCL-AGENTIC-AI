@@ -3,7 +3,7 @@ from datetime import date
 
 from django.test import SimpleTestCase
 
-from agent.intent.periods import resolve
+from agent.intent.periods import FISCAL_KINDS, KINDS, fiscal_selector, resolve
 
 
 class PeriodsTests(SimpleTestCase):
@@ -77,3 +77,31 @@ class PeriodsTests(SimpleTestCase):
     def test_an_unknown_comparison_raises(self):
         with self.assertRaises(ValueError):
             resolve('this_month', self.TODAY, compare_to='last_decade')
+
+
+class FiscalSelectorTests(SimpleTestCase):
+    """A fiscal year is named to ERP, never dated here -- see `fiscal_selector`."""
+
+    def test_a_year_sized_period_becomes_a_selector(self):
+        self.assertEqual(fiscal_selector('this_fiscal_year'), 'current')
+        self.assertEqual(fiscal_selector('last_fiscal_year'), 'previous')
+        # On a ledger "this year" is the books' year.
+        self.assertEqual(fiscal_selector('this_year'), 'current')
+        self.assertEqual(fiscal_selector('last_year'), 'previous')
+
+    def test_anything_shorter_has_none_and_is_dated_as_before(self):
+        for kind in ('today', 'last_month', 'this_quarter', 'q2'):
+            with self.subTest(kind=kind):
+                self.assertIsNone(fiscal_selector(kind))
+
+    def test_the_fiscal_kinds_are_not_calendar_kinds(self):
+        """HRM's `query_dataset` offers `KINDS`; it must not start offering these."""
+        self.assertFalse(FISCAL_KINDS & KINDS)
+        for kind in FISCAL_KINDS:
+            with self.subTest(kind=kind):
+                with self.assertRaises(ValueError):
+                    resolve(kind, date(2026, 9, 30))
+
+    def test_this_year_is_still_the_calendar_year_to_everything_else(self):
+        r = resolve('this_year', date(2026, 9, 30))
+        self.assertEqual((r.start, r.end), (date(2026, 1, 1), date(2026, 12, 31)))

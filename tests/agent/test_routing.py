@@ -75,6 +75,17 @@ QUESTIONS = {
     'create an empty boq for that work': 'create_boq_header',
     'add a line item to the boq for CE2E': 'create_boq_item',
     'add a boq item under the purbachal project': 'create_boq_item',
+    # The four inventory questions users were given wrong answers to.
+    'how much i have stock in the JS.R warehouse?': 'list_stock_balance',
+    'what is in the JS.R warehouse': 'list_stock_balance',
+    'what is the total item for Tanvir Constructions Limited?': 'list_items',
+    'how many items do we have': 'list_items',
+    'how many stock transfer entry available in the list': 'list_stock_transfers',
+    'how many material issues are there': 'list_material_issues',
+    'how many requisitions are pending': 'list_requisitions',
+    'Create Materials issue': 'create_material_issue',
+    'create a material issue for the purbachal project': 'create_material_issue',
+    'what is the stock position': 'query_erp_dataset',
 }
 
 

@@ -236,6 +236,43 @@ def budget(header_id, company_id, label='Open this budget'):
                      header_id=header_id, company_id=company_id)
 
 
+# Inventory and requisitions, in ERP. Paths from the frontend routes under
+# `src/app/(admin)/inventory-management/` and `requisition-management/`. The
+# material issue detail page reads `?company=` (not `company_id`) --
+# `material-issue/[id]/page.jsx`.
+ITEMS = '/inventory-management/item'
+STOCK_MANAGEMENT = '/inventory-management/stock-management'
+STOCK_TRANSFERS = '/inventory-management/stock-transfer'
+MATERIAL_ISSUES = '/inventory-management/material-issue'
+MATERIAL_ISSUE = '/inventory-management/material-issue/{id}?company={company_id}'
+REQUISITIONS = '/requisition-management/requisition-list'
+
+
+def items(label='Items'):
+    return reference(label, ITEMS)
+
+
+def stock_management(label='Stock management'):
+    return reference(label, STOCK_MANAGEMENT)
+
+
+def stock_transfers(label='Stock transfers'):
+    return reference(label, STOCK_TRANSFERS)
+
+
+def material_issues(label='Material issues'):
+    return reference(label, MATERIAL_ISSUES)
+
+
+def material_issue(issue_id, company_id, label='Open this material issue'):
+    return reference(label, MATERIAL_ISSUE, record=True,
+                     id=issue_id, company_id=company_id)
+
+
+def requisitions(label='Requisitions'):
+    return reference(label, REQUISITIONS)
+
+
 def boq_job(header_id, company_id, job_id, label='Review the import'):
     """The BOQ, with the import waiting for confirmation open on it."""
     return reference(label, BOQ_DETAIL_JOB, record=True, header_id=header_id,

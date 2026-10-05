@@ -49,11 +49,12 @@ model is never offered and a user told it cannot be done.
 from . import (attendance, datasets, discovery, documents, leave_approval,  # noqa: F401
                leave_hr, leave_self, locations, reports)
 from .erp import (analytics, boq, boq_import, budget_build, budget_items,  # noqa: F401
-                  budgets, catalogue, create, fix_rows, projects)
+                  budgets, catalogue, create, fix_rows, inventory, ledger,
+                  projects)
 
 __all__ = [
     'attendance', 'datasets', 'discovery', 'documents', 'locations', 'leave_approval', 'leave_hr', 'leave_self',
     'reports', 'analytics', 'boq', 'boq_import', 'budget_build', 'budget_items',
-    'budgets', 'catalogue', 'create',
+    'budgets', 'catalogue', 'create', 'inventory', 'ledger',
     'projects',
 ]

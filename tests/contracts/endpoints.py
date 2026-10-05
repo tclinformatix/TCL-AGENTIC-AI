@@ -30,6 +30,9 @@ _PM = 'project_management'
 _BOQ = f'{_PM}/boq_management'
 _BUD = f'{_PM}/budgeting_and_estimation'
 _INV = 'inventory_management/manage_inventory'
+_STOCK = 'inventory_management/stock_management'
+_TRANSFER = 'inventory_management/stock_transfer'
+_ISSUE = 'inventory_management/material_issue'
 _LEAVE = 'service_leave_management'
 _BUILDER = 'system_manager/utils/metadata_builder.py'
 
@@ -115,6 +118,74 @@ ENDPOINTS = {
         'repo': ERP,
         'source': [f'{_INV}/utils/inventory_utils.py'],
         'params': {'company_id', 'search', 'category_id'},
+    },
+    '/api/inventory-management/item/fetch-items/': {
+        'repo': ERP,
+        'source': [f'{_INV}/utils/inventory_utils.py'],
+        'params': {'company_id', 'search', 'category_id', 'sub_category_id',
+                   'is_active', 'is_stock_item', 'is_service', 'is_producible',
+                   'is_tool', 'sort_by'},
+    },
+    # ── ERP: stock, transfers, material issues ────────────────────────────
+    '/api/inventory-management/stock/balance/utils/': {
+        'repo': ERP,
+        'source': [f'{_STOCK}/views/stock_views.py'],
+        'params': {'company_id'},
+    },
+    '/api/inventory-management/stock/balance/fetch/': {
+        'repo': ERP,
+        'source': [f'{_STOCK}/views/stock_views.py'],
+        'params': {'company_id', 'item', 'warehouse', 'stock_status',
+                   'has_stock', 'search'},
+    },
+    '/api/inventory-management/transfer/stock-transfer/fetch/': {
+        'repo': ERP,
+        'source': [f'{_TRANSFER}/views/stock_transfer_views.py'],
+        'params': {'company_id', 'status', 'source_warehouse',
+                   'destination_warehouse', 'date_from', 'date_to',
+                   'is_reversed', 'search'},
+    },
+    '/api/inventory-management/issue/material-issue/fetch/': {
+        'repo': ERP,
+        'source': [f'{_ISSUE}/views/material_issue_views.py'],
+        'params': {'company_id', 'status', 'warehouse', 'project', 'requisition',
+                   'cost_center', 'purchase_order', 'source_grn', 'grn', 'item',
+                   'source_link_basis', 'date_from', 'date_to', 'is_reversed',
+                   'search'},
+    },
+    '/api/inventory-management/issue/material-issue/utils/': {
+        'repo': ERP,
+        'source': [f'{_ISSUE}/utils/material_issue_utils.py'],
+        'params': {'company_id', 'project_code', 'warehouse_id',
+                   'requisition_id', 'item_id'},
+    },
+    # ── ERP: requisitions ─────────────────────────────────────────────────
+    # No `company_id`: ERP scopes this list to the caller's own company.
+    '/api/requisition-management/requisitions/fetch-requisitions/': {
+        'repo': ERP,
+        'source': ['requisition_management/views/requisition_views.py'],
+        'params': {'project', 'cost_center', 'status', 'priority', 'from_store',
+                   'to_store', 'requested_by', 'created_by', 'search',
+                   'date_from', 'date_to', 'required_by_from', 'required_by_to',
+                   'raised_for_po', 'approval_date_from', 'approval_date_to'},
+    },
+    # ── ERP: governed analytics ───────────────────────────────────────────
+    # Every name here is read through `param_utils.get_*(query, '<name>')` --
+    # the view (`dataset`, `limit`) and `ERPAnalyticsContext.build`
+    # (`company_id`, `warehouse`) -- which the source check's
+    # `query_params.get` pattern does not see, so they are listed as dynamic.
+    #
+    # The second row of names is `query_ledger`'s: the dates every context
+    # parses, and `context.LEDGER_PARAMS`, which `build` copies into `extra`
+    # for `analytics/finance/ledger.py` to read.
+    '/api/ai-access/query/': {
+        'repo': ERP,
+        'source': ['ai_access/views.py', 'analytics/core/context.py'],
+        'params': set(),
+        'dynamic': {'dataset', 'warehouse', 'company_id', 'limit',
+                    'date_from', 'date_to', 'as_of', 'fy', 'coa_entity',
+                    'account', 'party', 'entity_type', 'comparative',
+                    'include_grir'},
     },
     # ── HRM ───────────────────────────────────────────────────────────────
     '/api/employee/employee/fetch-employees/': {

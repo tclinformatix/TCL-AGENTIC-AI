@@ -103,12 +103,18 @@ def search_catalogue_items(arguments, context):
 
     more = ('\n(There are more matches than are shown; a narrower search will '
             'find the rest.)' if truncated else '')
+    # A search page, not a count: capped at LIST_LIMIT and active items only.
+    # Worded so it cannot be read back as "the company has 40 items" -- the
+    # total is `list_items`'s, which reads the Items page's own count.
     return ok(
-        f'{len(found)} catalogue item(s)'
-        + (f' matching "{term}"' if term else '') + ':\n'
+        f'{len(found)} active catalogue item(s) found'
+        + (f' matching "{term}"' if term else '')
+        + (f' (a search shows at most {LIST_LIMIT})' if truncated or len(found) >= LIST_LIMIT
+           else '') + ':\n'
         + '\n'.join(_item_line(row) for row in found) + more,
         note='The code in square brackets is the SKU. Use it when adding the '
-             'item to a budget.',
+             'item to a budget. This is a search result, NOT the number of '
+             'items the company has; for that, use list_items.',
         data=found,
         display=layout(
             title='Item Catalogue' + (f' — "{term}"' if term else ''),
@@ -476,7 +482,8 @@ register_tool(ToolSpec(
         "tools) by name or SKU. Use this to check whether an item exists, to "
         "find its SKU and unit, or to list items matching a word. Returns "
         "candidates; never assume which one the user means when several "
-        "match."
+        "match. It does NOT count the catalogue: for how many items there "
+        "are, use list_items."
     ),
     summary='Search the Item Catalogue',
     service='erp',

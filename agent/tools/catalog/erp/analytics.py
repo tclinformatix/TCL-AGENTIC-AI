@@ -43,6 +43,8 @@ from ._scope import (
     CompanyAmbiguous, CompanyUnavailable, companies_for, company_problem,
     resolve_company,
 )
+from ._warehouse import WarehouseProblem, label as warehouse_label
+from ._warehouse import resolve_warehouse, warehouse_problem
 
 logger = logging.getLogger('nexora_ai.agent')
 
@@ -460,6 +462,18 @@ def _format_inventory_summary(data):
         text += (f" {shortage.get('below', 0)} item(s) below minimum stock, "
                   f"{shortage.get('out', 0)} of them out of stock.")
 
+    # Where it sits. Only worth saying across several warehouses -- narrowed to
+    # one, the ranking is that one warehouse again. Without it "which warehouse
+    # holds the most stock" had no answer in the text the model reads.
+    ranked = (data.get('by_warehouse') or {}).get('top') or []
+    if len(ranked) > 1:
+        lines = [
+            f"- {warehouse_label({'code': r.get('code'), 'name': r.get('label')})}: "
+            f"{_money(r.get('value'))} ({r.get('items')} item(s))"
+            for r in ranked[:_ROW_LIMIT]
+        ]
+        text += "\nBy warehouse, largest first:\n" + '\n'.join(lines)
+
     return text, {
         'position': position, 'by_status': data.get('by_status'),
         'by_category': data.get('by_category'), 'by_warehouse': data.get('by_warehouse'),
@@ -704,6 +718,34 @@ _FORMATTERS = {
 }
 
 
+def _erp_refusal(data, label):
+    """The answer when an ERP provider declined to give figures, or ``None``.
+
+    Every `ai_access` dataset refuses the same three ways, inside a 200, so
+    this is read here once -- for this tool and for `.ledger.query_ledger` --
+    rather than in every formatter.
+    """
+    # Same shape as HRM's `payroll_summary`: a chart of accounts belongs to
+    # one company, so a caller in scope of more than one gets asked to choose
+    # rather than a total summed across unrelated ledgers.
+    if data.get('needs_company'):
+        return empty(
+            f"{label} needs one company chosen first -- you have "
+            f"{data.get('company_count', 'more than one')} companies in scope, and their "
+            f"ledgers don't share one total. Pick a company on the relevant ERP tab and "
+            f"ask again."
+        )
+    if data.get('has_scope') is False:
+        return empty(f"No company is in your scope, so there is no {label.lower()} to read.")
+    # `finance.cash_position`/`cash_forecast`/`ap_ageing`/`ar_by_party`/
+    # `budget_variance` each report `available: False` with their own
+    # `reason` (no bank account set up, no forecast generated, no sync has
+    # run, ...) rather than a confident zero.
+    if data.get('available') is False:
+        return empty(data.get('reason') or f"{label} is not available.")
+    return None
+
+
 def query_erp_dataset(arguments, context):
     name = arguments.get('dataset')
     erp_key = _DATASETS.get(name)
@@ -760,6 +802,31 @@ def query_erp_dataset(arguments, context):
         # that it needs a company.
         pass
 
+    # One warehouse, when the user named one. ERP's inventory providers narrow
+    # every figure to `?warehouse=<uuid>` (`analytics/inventory/base.py::
+    # narrow`); before this argument existed the name was dropped and the user
+    # got the company total with an apology for it.
+    wanted = (arguments.get('warehouse') or '').strip()
+    if wanted and name.startswith('inventory_'):
+        try:
+            company_id = params.get('company_id') or resolve_company(
+                context, arguments.get('company'))
+            warehouse = resolve_warehouse(context, company_id, wanted)
+        except (CompanyAmbiguous, CompanyUnavailable) as exc:
+            return company_problem(exc)
+        except WarehouseProblem as exc:
+            return warehouse_problem(exc)
+        params['warehouse'] = warehouse['id']
+        covering = (
+            f"These figures are for the {warehouse_label(warehouse)} warehouse "
+            f"only, not the whole company. Say so in a few words."
+        )
+    elif wanted:
+        covering = (
+            f"{label} cannot be narrowed to one warehouse; these figures cover "
+            f"every warehouse. Say so in a few words."
+        )
+
     try:
         payload = get('/api/ai-access/query/', context, params)
     except Exception:
@@ -770,25 +837,9 @@ def query_erp_dataset(arguments, context):
 
     data = (payload or {}).get('data') or {}
 
-    # Same shape as HRM's `payroll_summary`: a chart of accounts belongs to
-    # one company, so a caller in scope of more than one gets asked to choose
-    # rather than a total summed across unrelated ledgers.
-    if data.get('needs_company'):
-        return empty(
-            f"{label} needs one company chosen first -- you have "
-            f"{data.get('company_count', 'more than one')} companies in scope, and their "
-            f"ledgers don't share one total. Pick a company on the relevant ERP tab and "
-            f"ask again."
-        )
-    if data.get('has_scope') is False:
-        return empty(f"No company is in your scope, so there is no {label.lower()} to read.")
-    # `finance.cash_position`/`cash_forecast`/`ap_ageing`/`ar_by_party`/
-    # `budget_variance` each report `available: False` with their own
-    # `reason` (no bank account set up, no forecast generated, no sync has
-    # run, ...) rather than a confident zero -- handled here, once, the same
-    # way `needs_company` is, rather than in every formatter.
-    if data.get('available') is False:
-        return empty(data.get('reason') or f"{label} is not available.")
+    refusal = _erp_refusal(data, label)
+    if refusal is not None:
+        return refusal
 
     formatted = _FORMATTERS[name](data)
     if formatted is None:
@@ -832,7 +883,11 @@ register_tool(ToolSpec(
         "stock'). inventory_summary: the stock position right now -- "
         "value, quantity, held-back and below-minimum -- for the caller's "
         "warehouses ('stock position', 'inventory value', 'how much stock "
-        "do we have'). inventory_flow: what moved in stock over the period "
+        "do we have', 'how much stock is in <warehouse>') -- pass "
+        "warehouse to narrow it to one warehouse; across several it also "
+        "ranks the warehouses. Its item count is distinct items IN STOCK, "
+        "not the Item Catalogue size. inventory_flow: what moved in stock "
+        "over the period "
         "-- received, consumed, turnover, most issued ('stock movement', "
         "'inventory turnover', 'what did we consume'). inventory_series: "
         "the same, per month, as a trend ('stock movement trend', "
@@ -867,7 +922,14 @@ register_tool(ToolSpec(
         "These are company-level summaries. They are NOT for one record named "
         "by its code: for a BOQ (BOQH-...) or its line items use boq_summary, "
         "for a BOQ line's budget or budget items (BOQI-...) use "
-        "budget_status, and for a catalogue item use search_catalogue_items."
+        "budget_status, and for a catalogue item use search_catalogue_items. "
+        "They are NOT record counts either: for how many items, stock "
+        "transfers, material issues or requisitions there are, use "
+        "list_items, list_stock_transfers, list_material_issues or "
+        "list_requisitions, which give the same total as the list screen. "
+        "They are NOT ledger totals: for total assets, liabilities, equity, "
+        "income, expenses or profit, one account's balance, or which "
+        "supplier is owed the most, use query_ledger."
     ),
     summary='Look up a governed ERP finance, inventory or procurement dataset',
     # It reads ERP. Left unset this defaulted to 'hrm', so an ERP outage on
@@ -880,6 +942,14 @@ register_tool(ToolSpec(
                 'type': 'string',
                 'enum': list(_DATASETS.keys()),
                 'description': 'Which ERP dataset to look up.',
+            },
+            'warehouse': {
+                'type': 'string',
+                'description': (
+                    'One warehouse, by its code or name exactly as the user '
+                    'said it (e.g. "JS.R"). Only for the inventory_* '
+                    'datasets, and only when the user named a warehouse.'
+                ),
             },
             'company': COMPANY_ARGUMENT,
         },

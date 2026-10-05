@@ -31,6 +31,18 @@ KINDS = frozenset({
 
 COMPARISONS = frozenset({'previous_period', 'same_period_last_year'})
 
+#: Periods only the ledger tool accepts, on top of :data:`KINDS`. Kept out of
+#: it deliberately: a fiscal year has no dates this service can work out. It
+#: runs July to June for most companies here and January to December for
+#: others, and which is a row in ERP's ``FiscalYear`` table -- so these are
+#: never passed to :func:`resolve`, only to :func:`fiscal_selector`.
+FISCAL_KINDS = frozenset({'this_fiscal_year', 'last_fiscal_year'})
+
+_FISCAL_SELECTORS = {
+    'this_fiscal_year': 'current', 'this_year': 'current',
+    'last_fiscal_year': 'previous', 'last_year': 'previous',
+}
+
 
 @dataclass(frozen=True)
 class PeriodRange:
@@ -130,6 +142,18 @@ def _comparison_bounds(start, end, compare_to):
             compare_end = end.replace(year=end.year - 1, day=28)
         return compare_start, compare_end, 'the same period last year'
     return None, None, ''
+
+
+def fiscal_selector(kind):
+    """The ``fy=`` value ERP resolves a year-sized period from, or ``None``.
+
+    For the ledger, "this year" IS the fiscal year -- nobody asking for this
+    year's profit means January to December when the books run July to June
+    -- so ``this_year`` and ``last_year`` map here too. A caller that wants
+    calendar dates (every HRM dataset does) keeps calling :func:`resolve`,
+    which is unchanged. ERP states the dates it used, so the reply can.
+    """
+    return _FISCAL_SELECTORS.get(kind)
 
 
 def resolve(kind, today, compare_to=None):

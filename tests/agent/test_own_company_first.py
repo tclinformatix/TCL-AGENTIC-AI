@@ -142,6 +142,33 @@ class ErpDatasetTests(SimpleTestCase):
         self.assertNotIn('company_id', mocked.call_args.args[2])
 
 
+class ErpLedgerTests(SimpleTestCase):
+    """`query_ledger` scopes the same way `query_erp_dataset` does."""
+
+    def _run(self, arguments, companies=ERP_COMPANIES):
+        from agent.tools.catalog.erp import ledger
+
+        context = a_context()
+        context.access = AccessSnapshot(username='tanvir', is_superuser=True, companies=COMPANIES)
+        context._erp_companies = companies
+        payload = {'data': {'needs_company': True, 'company_count': 2}}
+        with mock.patch.object(ledger, 'get', return_value=payload) as mocked:
+            result = ledger.query_ledger(arguments, context)
+        return result, mocked
+
+    def test_their_own_company_by_default(self):
+        _, mocked = self._run({'view': 'position'})
+        self.assertEqual(mocked.call_args.args[2]['company_id'], 'uuid-own')
+
+    def test_a_named_company_instead(self):
+        _, mocked = self._run({'view': 'party_balances', 'company': 'Madina Cement Industries'})
+        self.assertEqual(mocked.call_args.args[2]['company_id'], 'uuid-other')
+
+    def test_one_erp_company_sends_no_company(self):
+        _, mocked = self._run({'view': 'position'}, companies=ERP_COMPANIES[:1])
+        self.assertNotIn('company_id', mocked.call_args.args[2])
+
+
 class CompaniesInThePromptTests(SimpleTestCase):
     """The assistant has to know the companies exist to be asked about one."""
 

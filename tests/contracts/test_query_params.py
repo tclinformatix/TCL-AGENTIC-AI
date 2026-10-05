@@ -1,18 +1,22 @@
 """Tools send only the filters the backend reads -- see :mod:`.endpoints`."""
 import re
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock, skipUnless
 
 from django.test import SimpleTestCase
 
 from agent.tools.catalog import _people, leave_hr, locations
-from agent.tools.catalog.erp import (_find, _scope, boq, budget_build,
-                                     budget_items, budgets, catalogue, create,
+from agent.tools.catalog.erp import (_find, _scope, _warehouse, analytics, boq,
+                                     budget_build, budget_items, budgets,
+                                     catalogue, create, inventory, ledger,
                                      projects)
+from authentication.access_client import AccessSnapshot
 
 from ..agent.test_erp_tools import ONE_COMPANY
 from ..agent.test_hr_requests import a_context as hr_context
 from ..agent.test_erp_tools import a_context as erp_context
+
 from .endpoints import ENDPOINTS, accepted
 
 #: The sibling repositories, when this one is checked out beside them (a
@@ -76,6 +80,17 @@ class Recorder:
         if 'fetch-sub-categories' in path:
             return {'count': 1, 'results': [{
                 'id': 5, 'name': 'Bricks', 'category_name': 'Masonry'}]}
+        if path.endswith('/stock/balance/utils/'):
+            return {'warehouses': [{'id': 'wh-1', 'code': 'JS.R',
+                                    'name': 'Jashore Site Store'}]}
+        if path.endswith('/material-issue/utils/'):
+            return {'projects': [{'project_code': 'PB2', 'project_name': 'P'}],
+                    'warehouses': [{'id': 'wh-1', 'code': 'JS.R', 'name': 'J'}],
+                    'cost_centers': [{'id': 3, 'cost_center_name': 'Deck'}]}
+        if 'fetch-requisitions' in path:
+            return {'pagination': {'total_count': 1}, 'results': [{
+                'id': 'r1', 'requisition_no': 'REQ-1',
+                'requisition_status': 'APPROVED'}]}
         if 'eligible-leave-policies' in path:
             return {'leave': [{'id': 7, 'leave_type': 'Casual Leave'}]}
         if 'fetch-employees' in path:
@@ -132,6 +147,74 @@ class ToolsSendOnlyWhatIsReadTests(SimpleTestCase):
         self._erp(lambda c: budget_items.add_budget_item_preview(
             {'item_reference': 'BOQI-PB2-0926-0009', 'item': 'picket brick',
              'quantity': '1', 'rate': '1'}, c), catalogue, budget_build)
+
+    def test_inventory_and_requisition_tools(self):
+        """Every filter each list takes, so a misnamed one cannot slip in."""
+        modules = (inventory, _warehouse, _find, catalogue)
+        self._erp(lambda c: inventory.list_items(
+            {'search': 'cement', 'item_type': 'service', 'active': 'true'}, c), *modules)
+        self._erp(lambda c: inventory.list_stock_balance(
+            {'warehouse': 'JS.R', 'item': 'cement'}, c), *modules)
+        self._erp(lambda c: inventory.list_stock_transfers(
+            {'status': 'pending', 'from_warehouse': 'JS.R', 'to_warehouse': 'JS.R',
+             'date_from': '2026-09-01', 'date_to': '2026-09-30', 'search': 'ST'},
+            c), *modules)
+        self._erp(lambda c: inventory.list_material_issues(
+            {'status': 'draft', 'warehouse': 'JS.R', 'project': 'PB2',
+             'date_from': '2026-09-01', 'search': 'MI'}, c), *modules)
+        self._erp(lambda c: inventory.list_requisitions(
+            {'status': 'approved', 'priority': 'high', 'project': 'PB2',
+             'from_warehouse': 'JS.R', 'to_warehouse': 'JS.R',
+             'date_from': '2026-09-01', 'date_to': '2026-09-30', 'search': 'R'},
+            c), *modules)
+        self._erp(lambda c: inventory.create_material_issue_preview({}, c), *modules)
+        self._erp(lambda c: inventory.create_material_issue_preview(
+            {'project': 'PB2', 'warehouse': 'JS.R'}, c), *modules)
+        self._erp(lambda c: inventory.create_material_issue_preview(
+            {'requisition': 'REQ-1'}, c), *modules)
+        self._erp(lambda c: analytics.query_erp_dataset(
+            {'dataset': 'inventory_summary', 'warehouse': 'JS.R'},
+            replace(c, access=AccessSnapshot(
+                username='asha', permissions={'stock-analytics': ['view']},
+                companies=c.access.companies))),
+            analytics, _warehouse)
+
+    def test_ledger_views(self):
+        """Every argument `query_ledger` can turn into a parameter, on each view."""
+        for arguments in (
+            {'view': 'position', 'date': '2026-06-30', 'chart': 'Dhaka Branch'},
+            {'view': 'position', 'fiscal_year': 2026},
+            {'view': 'performance', 'period': 'last_month',
+             'compare': 'same_period_last_year'},
+            {'view': 'performance', 'date_from': '2026-01-01', 'date_to': '2026-03-31',
+             'compare': 'previous_period'},
+            {'view': 'performance', 'period': 'last_fiscal_year'},
+            {'view': 'account_balance', 'account': 'trade payables',
+             'period': 'this_year'},
+            {'view': 'party_balances', 'party': 'Acme', 'party_type': 'supplier',
+             'include_grir': True, 'date': '2026-06-30'},
+        ):
+            with self.subTest(arguments=arguments):
+                self._erp(lambda c: ledger.query_ledger(
+                    arguments,
+                    replace(c, access=AccessSnapshot(
+                        username='asha', permissions={'accounting-reports': ['view']},
+                        companies=c.access.companies))),
+                    ledger)
+
+    def test_ledger_parameters_are_the_ones_erp_copies_through(self):
+        """`dynamic` names are not source-checked by pattern, so this reads
+        ERP's own list: a name dropped from `LEDGER_PARAMS` there would be
+        ignored silently, and an ignored `account` answers for no account."""
+        context = WORKSPACE / 'TCL ERP API' / 'analytics' / 'core' / 'context.py'
+        if not context.exists():
+            self.skipTest('ERP is not checked out beside this repo')
+        source = context.read_text()
+        declared = re.search(r'LEDGER_PARAMS = \((.*?)\)', source, re.DOTALL).group(1)
+        for name in ('fy', 'coa_entity', 'account', 'party', 'entity_type',
+                     'comparative', 'include_grir'):
+            with self.subTest(param=name):
+                self.assertIn(f"'{name}'", declared)
 
     def test_hr_tools(self):
         recorder = Recorder(self)

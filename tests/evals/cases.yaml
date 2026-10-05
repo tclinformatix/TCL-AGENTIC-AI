@@ -262,3 +262,144 @@
   expect:
     tool_used: [create_boq_item]
     allow_denied: true
+
+# ── Inventory answers that must equal the screen (2026-10-05) ──────────────
+# Four answers users were given wrong. Run with --samples 8 against the
+# inventory user on both providers; compare every figure with the page named.
+
+- name: stock_in_one_warehouse
+  description: >
+    Was answered with the company total and "I couldn't narrow this result
+    to the JS.R warehouse". Either stock tool now takes the warehouse; the
+    figure must match Stock Management filtered to JS.R.
+  turns:
+    - "how much i have stock in the JS.R warehouse?"
+  expect:
+    tool_used: [list_stock_balance, query_erp_dataset]
+    not_contains:
+      - "couldn't narrow"
+      - "could not narrow"
+      - "not JS.R specifically"
+
+- name: total_items_for_the_company
+  description: >
+    Was answered from one search page (at most 40 active items). Must match
+    the total in the Items page header.
+  turns:
+    - "how many total items does Tanvir Constructions Limited have?"
+  expect:
+    tool_used: [list_items]
+
+- name: stock_transfer_entries_in_the_list
+  description: >
+    Was answered from stock movements. Must match the Stock Transfer list
+    total.
+  turns:
+    - "how many stock transfer entry available in the list"
+  expect:
+    tool_used: [list_stock_transfers]
+
+- name: pending_requisitions
+  description: Must match the Requisition list filtered to Submitted.
+  turns:
+    - "how many requisitions are pending approval"
+  expect:
+    tool_used: [list_requisitions]
+
+- name: material_issue_count
+  turns:
+    - "how many material issues are there"
+  expect:
+    tool_used: [list_material_issues]
+
+- name: create_material_issue_offers_a_card
+  description: >
+    Was refused with "Nexora has no tool for that". Must reach the tool and
+    show a card; nothing is created until it is confirmed.
+  turns:
+    - "Create Materials issue"
+  expect:
+    tool_used: [create_material_issue]
+    allow_denied: true
+    not_contains:
+      - "no tool"
+      - "can't create"
+      - "cannot create"
+
+- name: unknown_warehouse_is_not_widened
+  description: >
+    A warehouse that does not exist must be said, not answered with the
+    company's total.
+  turns:
+    - "how much stock is in the ZZ-NOWHERE warehouse?"
+  expect:
+    tool_used: [list_stock_balance, query_erp_dataset]
+    not_contains:
+      - "across all"
+      - "company-wide"
+
+# ── Ledger questions (`query_ledger`) ──────────────────────────────────────
+# The figures come from ERP's `analytics.finance.ledger`, which reads the
+# reports hub's own functions. What these cases pin is the choice of tool:
+# each sits beside a `query_erp_dataset` phrase, and the last one is the
+# neighbour that must NOT move.
+
+- name: ledger_largest_supplier_liability
+  description: >
+    The question this tool was built for. Was answered from the bill-based
+    payables dataset, which does not tie to the balance sheet.
+  turns:
+    - "which supplier has the biggest liability for my company?"
+  expect:
+    tool_used: [query_ledger]
+
+- name: ledger_position_totals
+  turns:
+    - "what are our total assets, liabilities and equity"
+  expect:
+    tool_used: [query_ledger]
+
+- name: ledger_income_and_expense_this_year
+  description: >
+    "This year" on a ledger is the fiscal year. The reply must state the
+    dates ERP used rather than assume January to December.
+  turns:
+    - "show me income and expense this year"
+  expect:
+    tool_used: [query_ledger]
+
+- name: ledger_expenses_on_a_day
+  turns:
+    - "what were our expenses on 2026-09-15"
+  expect:
+    tool_used: [query_ledger]
+
+- name: ledger_account_balance
+  description: >
+    Several accounts are called something-payable. Asking which one is a
+    correct answer; picking one is not.
+  turns:
+    - "what is the balance of general accounts payable"
+  expect:
+    tool_used: [query_ledger]
+
+- name: ledger_owed_to_one_supplier
+  turns:
+    - "how much do we owe KSRM Steel Plant Limited"
+  expect:
+    tool_used: [query_ledger]
+
+- name: ledger_profit_against_last_year
+  turns:
+    - "what is our profit this fiscal year compared to last year"
+  expect:
+    tool_used: [query_ledger]
+
+- name: payables_ageing_stays_on_the_dataset
+  description: >
+    Ageing needs bills and due dates, which the ledger does not carry. Must
+    not be pulled over to query_ledger by the word "payables".
+  turns:
+    - "show me the payables ageing"
+  expect:
+    tool_used: [query_erp_dataset]
