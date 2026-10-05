@@ -28,7 +28,7 @@ jobs:
             ATTEMPT=0
 
             deploy() {
-              cd /root/ai-api.tclinformatix
+              cd /root/app/nexora/backend/nexora.ai
               git pull origin production
               source venv/bin/activate
               pip install -r requirements.txt --quiet

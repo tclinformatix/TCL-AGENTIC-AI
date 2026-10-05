@@ -45,15 +45,17 @@ def redis_db(environment=None):
 def redis_url(db=None, environment=None):
     """A ``redis://`` URL for this environment's database.
 
-    In production the Redis instance is on the app host, so production reaches
-    it over loopback instead of back out across the public interface. Other
-    environments use a password-less Redis on the developer's own machine: the
-    VPS one is reached over a lossy link that stalls requests.
+    Production always uses the VPS Redis (VPS_SERVER_IP), wherever the process
+    runs, so a production-mode run from another machine still shares the live
+    cache and broker. Other environments use a password-less Redis on the
+    developer's own machine: the VPS one is reached over a lossy link that
+    stalls requests.
     """
     environment = environment or os.environ.get('PROJECT_ENVIRONMENT')
     port = os.environ.get('REDIS_SERVER_PORT', '6379')
     db = redis_db(environment) if db is None else db
     if environment == 'production':
         password = os.environ.get('REDIS_SERVER_PASSWORD')
-        return f"redis://:{password}@localhost:{port}/{db}"
+        host = os.environ.get('VPS_SERVER_IP')
+        return f"redis://:{password}@{host}:{port}/{db}"
     return f"redis://127.0.0.1:{port}/{db}"
