@@ -7,7 +7,8 @@ fills that in from the caller's access snapshot, which is what stops a tool that
 looks like a site report from being a way to read every site.
 """
 import logging
-from datetime import date
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from ..registry import Scope, ToolSpec, register_tool
 from ..results import empty, layout, ok, unavailable
@@ -15,6 +16,9 @@ from ._http import get
 
 
 logger = logging.getLogger('nexora_ai.agent')
+
+# HRM dates attendance in the company timezone, not the AI server's.
+COMPANY_TZ = ZoneInfo('Asia/Dhaka')
 
 
 def attendance_today(arguments, context):
@@ -36,13 +40,22 @@ def attendance_today(arguments, context):
             "be looked up."
         )
 
-    day = arguments.get('date') or date.today().isoformat()
+    day = arguments.get('date') or datetime.now(COMPANY_TZ).date().isoformat()
     location_ids = list(context.location_ids or [])
     if not location_ids:
         return empty("The user's account is not assigned to any location.")
 
     access = context.access
-    totals = {'present': 0, 'absent': 0, 'late': 0, 'on_leave': 0, 'expected': 0}
+    # Narrowing by name only ever picks among the locations the user may already see.
+    wanted = (arguments.get('location') or '').strip().lower()
+    if wanted:
+        matched = [lid for lid in location_ids
+                   if wanted in (access.location_name(lid) or '').lower()]
+        if not matched:
+            return empty(f"No location matching '{arguments.get('location')}' is available to this user.")
+        location_ids = matched
+    totals = {'present': 0, 'absent': 0, 'late': 0, 'on_leave': 0, 'expected': 0,
+              'attended': 0, 'scheduled': 0}
     per_location, failures, table = [], [], []
 
     for location_id in location_ids:
@@ -74,6 +87,10 @@ def attendance_today(arguments, context):
         totals['late'] += late
         totals['on_leave'] += on_leave
         totals['expected'] += expected
+        # HRM's own definition: attended / scheduled, with leave and holidays excluded.
+        scheduled = int(headcount.get('scheduled') or 0)
+        totals['scheduled'] += scheduled
+        totals['attended'] += int(headcount.get('attended') or 0)
 
         table.append((access.location_name(location_id), present, absent, late,
                       on_leave, expected))
@@ -91,8 +108,8 @@ def attendance_today(arguments, context):
     # The rate is computed here, not by the model, and it is omitted rather
     # than shown as 0% when nobody was expected -- a site with nobody scheduled
     # has no attendance rate, and "0%" reads as a total no-show.
-    rate = (f"{totals['present'] / totals['expected'] * 100:.0f}% present"
-            if totals['expected'] else 'attendance rate not available')
+    rate = (f"{totals['attended'] / totals['scheduled'] * 100:.0f}% attendance rate"
+            if totals['scheduled'] else 'attendance rate not available')
 
     note = ''
     if failures:
