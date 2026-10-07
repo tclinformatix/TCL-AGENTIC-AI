@@ -10,6 +10,9 @@ jobs:
     name: SSH Deploy to VPS
     runs-on: ubuntu-latest
     environment: production
+    # The server pulls with this run's GITHUB_TOKEN, which only needs to read the repo.
+    permissions:
+      contents: read
 
     steps:
       - name: Deploy via SSH
