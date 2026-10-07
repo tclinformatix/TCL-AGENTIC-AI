@@ -10,9 +10,6 @@ jobs:
     name: SSH Deploy to VPS
     runs-on: ubuntu-latest
     environment: production
-    # The server pulls with this run's GITHUB_TOKEN, which only needs to read the repo.
-    permissions:
-      contents: read
 
     steps:
       - name: Deploy via SSH
@@ -42,12 +39,8 @@ jobs:
             done
 
             source venv/bin/activate
-            # Loads the production settings: stops here if .env is missing a
-            # required value (e.g. SECRET_KEY still a django-insecure placeholder).
             python3 manage.py check
-            # Migrations come from the repository. Generating them on the
-            # server wrote files nobody reviewed and that diverge from git.
             python3 manage.py migrate
-            systemctl restart nexora.ai.service
+            sudo systemctl restart nexora.ai.service nginx
             supervisorctl restart nexora-ai-celery-worker nexora-ai-celery-beat
             echo "Deployment complete!"
