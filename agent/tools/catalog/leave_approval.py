@@ -52,14 +52,12 @@ from ._http import (DAYS, END, LEAVE_TYPE, PERSON, START, clean, get,
                     merged, name, post, pretty_range, resolve_date, rows,
                     value)
 
-QUEUE = '/api/service_leave_management/approvals/pending-approvals/'
+QUEUE = '/api/service_leave_management/leave-management/pending-approvals/'
 MANAGE = '/api/service_leave_management/leave-management'
 
-#: Reading the queue rides on the legacy approvals feature, which is the only
-#: endpoint that returns an ``approval_id`` alongside ``can_override`` and
-#: ``approver_type``. Acting rides on the v2 feature. They are genuinely
-#: different grants in HRM and are not interchangeable.
-READ_FEATURE = 'leave-approval'
+#: Reading the queue and acting on it are the same grant in HRM now: both live on
+#: the leave-management router.
+READ_FEATURE = 'employee-leave-management'
 ACT_FEATURE = 'employee-leave-management'
 
 
@@ -836,7 +834,7 @@ register_tool(ToolSpec(
     denied_hint=(
         'You are not set up as a leave approver, so there is no approval queue '
         'for you. If that is wrong, your Nexora administrator can grant you '
-        'leave-approval:view.'
+        'employee-leave-management:view.'
     ),
 ))
 
