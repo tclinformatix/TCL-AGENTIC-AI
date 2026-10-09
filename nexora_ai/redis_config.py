@@ -58,4 +58,8 @@ def redis_url(db=None, environment=None):
         password = os.environ.get('REDIS_SERVER_PASSWORD')
         host = os.environ.get('VPS_SERVER_IP')
         return f"redis://:{password}@{host}:{port}/{db}"
-    return f"redis://127.0.0.1:{port}/{db}"
+    # Containers (Kubernetes) point DEV_REDIS_HOST / DEV_REDIS_PASSWORD at the cluster Redis.
+    host = os.environ.get('DEV_REDIS_HOST') or '127.0.0.1'
+    password = os.environ.get('DEV_REDIS_PASSWORD')
+    auth = f":{password}@" if password else ''
+    return f"redis://{auth}{host}:{port}/{db}"

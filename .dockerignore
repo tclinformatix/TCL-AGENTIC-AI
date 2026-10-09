@@ -1,0 +1,40 @@
+# Secrets - supplied by the Kubernetes Secret at runtime
+.env
+.env.*
+
+# Local environments and caches
+venv/
+.venv/
+env/
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
+
+# Runtime data - mounted / written in the container
+**/Media_Files/
+**/logs/
+**/*.log
+
+# Dumps never belong in an image
+**/*.sql
+**/*.sql.gz
+**/*.dump
+**/*.backup
+**/*.bak
+
+# Tooling and docs not needed at runtime
+.git/
+.github/
+.vscode/
+.idea/
+.claude/
+.codegraph/
+docs/
+_README_DOCS/
+tests/
+Dockerfile
+.dockerignore
