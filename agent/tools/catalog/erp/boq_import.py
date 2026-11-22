@@ -24,6 +24,8 @@ import logging
 
 from django.utils import timezone
 
+from conversations.storage_utils import local_copy, suffix_for
+
 from agent import links
 from agent.interactions import (ON_SCREEN, Fact, Interaction, Kind, Option,
                                 Stage, Variant)
@@ -101,10 +103,10 @@ def import_boq_preview(arguments, context):
         )
 
     try:
-        with attachment.file.open('rb'):
-            path = attachment.file.path
-        info = pipeline.inspect(path, attachment.content_type,
-                                attachment.original_name)
+        # The readers take a path; on object storage that is a temporary copy.
+        with local_copy(attachment.file, suffix=suffix_for(attachment)) as path:
+            info = pipeline.inspect(path, attachment.content_type,
+                                    attachment.original_name)
     except tables.UnreadableDocument as exc:
         return invalid(
             f'That file could not be opened. {exc}',

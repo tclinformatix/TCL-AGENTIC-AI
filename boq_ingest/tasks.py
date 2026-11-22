@@ -16,6 +16,7 @@ from celery import shared_task
 
 from agent.ingestion import pipeline, tables
 from agent.providers.base import ProviderError
+from conversations.storage_utils import local_copy, suffix_for
 
 from . import progress
 from .models import BOQExtraction
@@ -60,13 +61,13 @@ def extract_document(self, extraction_id):
         progress.publish(extraction.pk, done, total, note)
 
     try:
-        with attachment.file.open('rb'):
-            path = attachment.file.path
-        pipeline.run(
-            extraction, path,
-            attachment.content_type, attachment.original_name,
-            progress=report,
-        )
+        # The readers take a path; on object storage that is a temporary copy.
+        with local_copy(attachment.file, suffix=suffix_for(attachment)) as path:
+            pipeline.run(
+                extraction, path,
+                attachment.content_type, attachment.original_name,
+                progress=report,
+            )
     except pipeline.DocumentTooLong as exc:
         extraction.touch(
             status=BOQExtraction.Status.FAILED,

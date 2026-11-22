@@ -17,6 +17,7 @@ from django.utils import timezone
 
 from . import legacy_office
 from .models import Attachment, Conversation, Message
+from .storage_utils import local_copy
 
 logger = logging.getLogger('nexora_ai.agent')
 
@@ -313,13 +314,15 @@ def _transcribe_pdf(attachment, limit):
         total = max_pages
 
     parts, used = [], 0
-    for page in range(1, min(total, max_pages) + 1):
-        if used >= limit:
-            break
-        for image in tables.rasterise(attachment.file.path, first=page, last=page, dpi=dpi):
-            text = _transcribe(image)
-            parts.append(f'[Page {page}]\n{text}')
-            used += len(text)
+    # pdftoppm needs a path; on object storage that is a temporary copy.
+    with local_copy(attachment.file, suffix='.pdf') as pdf_path:
+        for page in range(1, min(total, max_pages) + 1):
+            if used >= limit:
+                break
+            for image in tables.rasterise(pdf_path, first=page, last=page, dpi=dpi):
+                text = _transcribe(image)
+                parts.append(f'[Page {page}]\n{text}')
+                used += len(text)
     if total > max_pages:
         parts.append(
             f'[Only the first {max_pages} of {total} pages were read. The rest '

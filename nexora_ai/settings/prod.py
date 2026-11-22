@@ -88,3 +88,47 @@ STATICFILES_DIRS = [os.path.join(BASE_DIR, 'static')]
 
 MEDIA_ROOT = os.path.join(BASE_DIR, 'Media_Files/')
 MEDIA_URL = '/media_files/'
+
+# Media storage: Cloudflare R2 (private bucket) in production.
+# PROD_USE_R2 gates the switch so the code can ship before the files are
+# migrated (see migrate_media_to_r2.py) and can be rolled back by flipping it.
+# Object keys equal FileField.name, i.e. the path relative to MEDIA_ROOT, so no
+# database rows change. MEDIA_ROOT stays defined: the migration script reads it.
+USE_R2 = os.getenv('PROD_USE_R2', 'False').strip().lower() in ('1', 'true', 'yes')
+
+if USE_R2:
+    _r2_missing = [
+        name for name in (
+            'PROD_R2_ACCOUNT_ID', 'PROD_R2_ACCESS_KEY_ID',
+            'PROD_R2_SECRET_ACCESS_KEY', 'PROD_R2_BUCKET_NAME',
+        ) if not os.getenv(name)
+    ]
+    if _r2_missing:
+        from django.core.exceptions import ImproperlyConfigured
+        raise ImproperlyConfigured(
+            f'PROD_USE_R2 is on but these are not set: {", ".join(_r2_missing)}'
+        )
+    STORAGES = {
+        'default': {
+            'BACKEND': 'storages.backends.s3.S3Storage',
+            'OPTIONS': {
+                'bucket_name': os.getenv('PROD_R2_BUCKET_NAME'),
+                'endpoint_url': f"https://{os.getenv('PROD_R2_ACCOUNT_ID')}.r2.cloudflarestorage.com",
+                'access_key': os.getenv('PROD_R2_ACCESS_KEY_ID'),
+                'secret_key': os.getenv('PROD_R2_SECRET_ACCESS_KEY'),
+                'region_name': 'auto',
+                'signature_version': 's3v4',
+                # R2 has no object ACLs; the bucket itself is private.
+                'default_acl': None,
+                # Private bucket: FieldFile.url returns a presigned, expiring URL.
+                'querystring_auth': True,
+                'querystring_expire': int(os.getenv('PROD_R2_URL_EXPIRE_SECONDS', '3600')),
+                # Match FileSystemStorage: a name clash gets a suffix, never overwrites.
+                'file_overwrite': False,
+                'location': '',
+            },
+        },
+        'staticfiles': {
+            'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage',
+        },
+    }
