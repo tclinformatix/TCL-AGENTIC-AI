@@ -1,0 +1,54 @@
+name: CI
+
+# On every pull request, and before every production deploy (deploy.yml).
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Checks and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: nexora
+          POSTGRES_PASSWORD: ci
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      TZ: Asia/Dhaka
+      # Not secrets: they only ever sign requests inside this job.
+      SECRET_KEY: ci-only-0000000000000000000000000000000000000000000000000000
+      SERVICE_AUTH_SECRET: ci-only
+      PROJECT_ENVIRONMENT: test
+      TEST_DATABASE_ENGINE: django.db.backends.postgresql
+      TEST_DATABASE_NAME: ai
+      TEST_DATABASE_USER: nexora
+      TEST_DATABASE_PASSWORD: ci
+      TEST_DATABASE_HOST: 127.0.0.1
+      TEST_DATABASE_PORT: '5432'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python manage.py check
+      - name: Every model change has a migration
+        run: python manage.py makemigrations --check --dry-run
+      - name: Tests
+        # --keepdb: a background thread can still hold the test database when
+        # the run ends, and dropping it then fails a run that passed.
+        run: python manage.py test --noinput --keepdb

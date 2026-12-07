@@ -15,6 +15,7 @@ _SETTINGS_BY_ENVIRONMENT = {
     'production': 'nexora_ai.settings.prod',
     'test': 'nexora_ai.settings.test',
     'true_test': 'nexora_ai.settings.true_test',
+    'staging': 'nexora_ai.settings.staging',
 }
 
 DEFAULT_SETTINGS_MODULE = 'nexora_ai.settings.dev'
