@@ -30,6 +30,7 @@ jobs:
       TZ: Asia/Dhaka
       # Not secrets: they only ever sign requests inside this job.
       SECRET_KEY: ci-only-0000000000000000000000000000000000000000000000000000
+      SERVICE_NAME: nexora_ai
       SERVICE_AUTH_SECRET: ci-only
       PROJECT_ENVIRONMENT: test
       TEST_DATABASE_ENGINE: django.db.backends.postgresql
