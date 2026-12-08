@@ -34,10 +34,10 @@ jobs:
           command_timeout: 45m
           script: |
             set -eo pipefail
-            cd /root/app/nexora/staging/ai
+            cd /srv/nexora-staging/ai
             git fetch origin staging
             git reset --hard origin/staging
             venv/bin/pip install -r requirements.txt --quiet
             venv/bin/python manage.py check
             venv/bin/python manage.py migrate --noinput
-            systemctl restart nexora-staging-ai nexora-staging-ai-worker
+            sudo /usr/local/sbin/nexora-staging-ctl ai
