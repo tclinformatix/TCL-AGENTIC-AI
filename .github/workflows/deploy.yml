@@ -6,7 +6,11 @@ on:
       - production
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   deploy:
+    needs: ci
     name: SSH Deploy to VPS
     runs-on: ubuntu-latest
     environment: production

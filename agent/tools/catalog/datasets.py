@@ -179,6 +179,23 @@ def _format_my_pay_forecast(range_, data):
     pay_period = data.get('pay_period') or {}
     recoveries = data.get('upcoming_recoveries') or {}
     excludes = data.get('excludes') or []
+    if data.get('mode') == 'ACTUAL':
+        # The period's payroll is approved or paid: these are the payslip's own
+        # figures, not an estimate, and must not be described as one.
+        state = (data.get('statement') or {}).get('state')
+        verb = 'was paid' if state == 'PAID' else 'is approved at'
+        text = (
+            f"Your salary for {pay_period.get('name', 'the current pay period')} "
+            f"{verb} {_taka(data.get('net'))} net "
+            f"(gross {_taka(data.get('gross_pay'))}, tax "
+            f"{_taka((data.get('tax') or {}).get('paid'))}, "
+            f"{_taka(recoveries.get('total'))} in loan/advance recoveries)."
+        )
+        return text, {
+            'pay_period': pay_period, 'state': state, 'net': data.get('net'),
+            'gross_pay': data.get('gross_pay'), 'tax': data.get('tax'),
+            'upcoming_recoveries': recoveries,
+        }
     text = (
         f"Your pay forecast for {pay_period.get('name', 'the current pay period')} "
         f"— an estimated {_taka(data.get('projected_before_tax'))} before tax "
