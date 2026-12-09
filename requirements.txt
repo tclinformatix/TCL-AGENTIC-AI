@@ -16,6 +16,7 @@ uvicorn[standard]==0.34.0
 redis==7.4.0
 django-redis==6.0.0
 celery==5.4.0
+packaging==26.3  # kombu imports it at start; it was only ever installed by hand
 django-celery-beat==2.9.0
 
 # --- HTTP ------------------------------------------------------------------
