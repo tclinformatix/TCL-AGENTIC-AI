@@ -3,10 +3,12 @@ name: CI
 # On every pull request, and before every production deploy (deploy.yml).
 on:
   pull_request:
+    paths-ignore: ['**.md', 'docs/**']
   workflow_call:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -41,15 +43,81 @@ jobs:
       TEST_DATABASE_PORT: '5432'
     steps:
       - uses: actions/checkout@v4
+      - name: Skip if this exact tree already passed CI
+        # A push to production is usually staging's tree, merged. If a CI run already
+        # passed on the identical tree (any branch), testing it again buys nothing
+        # but Actions minutes. Anything new on the branch changes the tree.
+        id: tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tree=$(git rev-parse 'HEAD^{tree}')
+          for wf in ci.yml deploy-staging.yml deploy.yml; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$wf/runs?status=success&per_page=30" \
+              -q '.workflow_runs[].head_sha' 2>/dev/null || true
+          done | sort -u | while read -r sha; do
+            if [ "$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$sha" -q .tree.sha 2>/dev/null)" = "$tree" ]; then
+              echo "Tree $tree already passed CI at $sha: skipping the checks."
+              echo "tested=true" >> "$GITHUB_OUTPUT"
+              break
+            fi
+          done
       - uses: actions/setup-python@v5
+        if: steps.tree.outputs.tested != 'true'
         with:
           python-version: '3.11'
           cache: pip
       - run: pip install -r requirements.txt
+        if: steps.tree.outputs.tested != 'true'
       - run: python manage.py check
+        if: steps.tree.outputs.tested != 'true'
       - name: Every model change has a migration
+        if: steps.tree.outputs.tested != 'true'
         run: python manage.py makemigrations --check --dry-run
       - name: Tests
+        if: steps.tree.outputs.tested != 'true'
         # --keepdb: a background thread can still hold the test database when
         # the run ends, and dropping it then fails a run that passed.
         run: python manage.py test --noinput --keepdb
+      - name: Email the failure
+        # Same mail as a failed deploy (deploy/vps/notify.py in the HRM repository),
+        # sent from here because CI fails before anything reaches the server.
+        if: failure()
+        env:
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          PUSHER: ${{ github.event.pusher.email }}
+          STEPS: ${{ toJSON(steps) }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, smtplib, subprocess
+          from email.message import EmailMessage
+          e = os.environ
+          if not e.get('SMTP_PASSWORD'):
+              raise SystemExit('No SMTP_PASSWORD secret: not mailing.')
+          git = lambda *a: subprocess.run(['git', *a], capture_output=True, text=True).stdout.strip()
+          sha = git('rev-parse', 'HEAD'); author = git('log', '-1', '--format=%ae')
+          failed = [k for k, v in json.loads(e['STEPS']).items() if v.get('outcome') == 'failure']
+          ref = e.get('GITHUB_HEAD_REF') or e['GITHUB_REF_NAME']
+          body = [f"CI failed for {e['GITHUB_REPOSITORY']} ({ref}), so nothing was deployed.", '',
+                  f"Commit:     {sha}", f"Message:    {git('log', '-1', '--format=%s')}",
+                  f"Author:     {git('log', '-1', '--format=%an <%ae>')}",
+                  f"Pushed by:  {e.get('PUSHER') or e['GITHUB_ACTOR']}",
+                  f"Failed:     {', '.join(failed) or 'see the run'}", f"Run:        {e['RUN_URL']}"]
+          log = pathlib.Path('test.log')
+          if log.exists():
+              body += ['', 'Last 150 lines of test.log:', '-' * 72, *log.read_text(errors='replace').splitlines()[-150:]]
+          to = [x.strip() for x in e.get('MAIL_TO', e['SMTP_USER']).split(',') if x.strip()]
+          for x in (author, e.get('PUSHER', '')):
+              if '@' in x and 'noreply' not in x.lower() and x not in to:
+                  to.append(x)
+          m = EmailMessage()
+          m['Subject'] = f"❌ CI failed: {e['GITHUB_REPOSITORY'].split('/')[1]} {ref} ({sha[:7]})"
+          m['From'] = f"Nexora CI <{e['SMTP_USER']}>"; m['To'] = ', '.join(to)
+          m.set_content('\n'.join(body))
+          with smtplib.SMTP('smtp.gmail.com', 587, timeout=30) as s:
+              s.starttls(); s.login(e['SMTP_USER'], e['SMTP_PASSWORD']); s.send_message(m)
+          print('mailed', ', '.join(to))
+          PY
