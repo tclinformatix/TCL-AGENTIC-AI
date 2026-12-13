@@ -3,10 +3,12 @@ name: CI
 # On every pull request, and before every production deploy (deploy.yml).
 on:
   pull_request:
+    paths-ignore: ['**.md', 'docs/**']
   workflow_call:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -41,15 +43,39 @@ jobs:
       TEST_DATABASE_PORT: '5432'
     steps:
       - uses: actions/checkout@v4
+      - name: Skip if this exact tree already passed CI
+        # A push to production is usually staging's tree, merged. If a CI run already
+        # passed on the identical tree (any branch), testing it again buys nothing
+        # but Actions minutes. Anything new on the branch changes the tree.
+        id: tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tree=$(git rev-parse 'HEAD^{tree}')
+          for wf in ci.yml deploy-staging.yml deploy.yml; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$wf/runs?status=success&per_page=30" \
+              -q '.workflow_runs[].head_sha' 2>/dev/null || true
+          done | sort -u | while read -r sha; do
+            if [ "$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$sha" -q .tree.sha 2>/dev/null)" = "$tree" ]; then
+              echo "Tree $tree already passed CI at $sha: skipping the checks."
+              echo "tested=true" >> "$GITHUB_OUTPUT"
+              break
+            fi
+          done
       - uses: actions/setup-python@v5
+        if: steps.tree.outputs.tested != 'true'
         with:
           python-version: '3.11'
           cache: pip
       - run: pip install -r requirements.txt
+        if: steps.tree.outputs.tested != 'true'
       - run: python manage.py check
+        if: steps.tree.outputs.tested != 'true'
       - name: Every model change has a migration
+        if: steps.tree.outputs.tested != 'true'
         run: python manage.py makemigrations --check --dry-run
       - name: Tests
+        if: steps.tree.outputs.tested != 'true'
         # --keepdb: a background thread can still hold the test database when
         # the run ends, and dropping it then fails a run that passed.
         run: python manage.py test --noinput --keepdb
