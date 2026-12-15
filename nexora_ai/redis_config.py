@@ -16,7 +16,12 @@ the only written record:
     5   Nexora AI   production
     6   Nexora AI   test
     7   Nexora AI   true_test
+    8   HRM      staging: cache, celery
+    9   HRM      staging: channel layers
     10-12  HRM   cache (development / test / true_test)
+    13  HRM      true_test test runs
+    14  ERP      staging: cache, celery
+    15  Nexora AI   staging
 
 Nexora AI shares one database per environment between its cache and its Celery
 broker, as HRM does. They hold different key prefixes and the volume here is
@@ -30,6 +35,7 @@ _DB_BY_ENVIRONMENT = {
     'production': '5',
     'test': '6',
     'true_test': '7',
+    'staging': '15',
 }
 
 
@@ -45,7 +51,7 @@ def redis_db(environment=None):
 def redis_url(db=None, environment=None):
     """A ``redis://`` URL for this environment's database.
 
-    Production always uses the VPS Redis (VPS_SERVER_IP), wherever the process
+    Production and staging always use the VPS Redis (VPS_SERVER_IP), wherever the process
     runs, so a production-mode run from another machine still shares the live
     cache and broker. Other environments use a password-less Redis on the
     developer's own machine: the VPS one is reached over a lossy link that
@@ -54,7 +60,7 @@ def redis_url(db=None, environment=None):
     environment = environment or os.environ.get('PROJECT_ENVIRONMENT')
     port = os.environ.get('REDIS_SERVER_PORT', '6379')
     db = redis_db(environment) if db is None else db
-    if environment == 'production':
+    if environment in ('production', 'staging'):
         password = os.environ.get('REDIS_SERVER_PASSWORD')
         host = os.environ.get('VPS_SERVER_IP')
         return f"redis://:{password}@{host}:{port}/{db}"

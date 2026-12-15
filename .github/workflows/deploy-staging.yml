@@ -1,0 +1,48 @@
+name: Deploy to staging
+
+# Staging: TCL HRM API/deploy/staging/README.md. Skipped until the server is set
+# up and this repository's variable STAGING_READY is `true`.
+on:
+  push:
+    branches: [staging]
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read  # ci.yml looks up earlier runs of the same tree
+
+concurrency:
+  group: deploy-staging
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+    secrets: inherit  # the failure email
+
+  deploy:
+    needs: ci
+    if: vars.STAGING_READY == 'true'
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - name: Start the deploy on the server
+        # The server runs the deploy in the background (deploy/vps/nexora-deploy in the
+        # HRM repository) and emails the result with its log. This job only starts it,
+        # so no Actions minutes are spent waiting for pip, migrations or a build.
+        env:
+          HOST: ${{ secrets.VPS_HOST }}
+          PORT: ${{ secrets.VPS_PORT }}
+          LOGIN: ${{ secrets.VPS_USER }}
+          KEY: ${{ secrets.VPS_SSH_KEY }}
+          PUSHER: ${{ github.event.pusher.email }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          hostkey='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAnAC+sTOfZnRSUcyaDGAC/hiHKHXbtcWOfTyfliqkgb'
+          printf '%s %s\n[%s]:%s %s\n' "$HOST" "$hostkey" "$HOST" "${PORT:-22}" "$hostkey" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/deploy_key -p "${PORT:-22}" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=30 \
+            "$LOGIN@$HOST" /usr/local/sbin/nexora-deploy ai staging "$GITHUB_SHA" \
+            "$(printf %q "$RUN_URL")" "$(printf %q "$PUSHER")"
